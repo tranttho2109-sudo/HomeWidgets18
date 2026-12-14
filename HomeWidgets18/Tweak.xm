@@ -40,6 +40,19 @@ static const NSInteger kHW18SnapViewTag   = 281899;
 - (id)icon;
 @end
 
+@interface SBIconScrollView : UIScrollView
+@end
+
+@interface SBIconListPageControl : UIPageControl
+@end
+
+@interface HW18ExtraPageView : UIView
+@property (nonatomic, assign) NSInteger pageIndex;
+@end
+
+@implementation HW18ExtraPageView
+@end
+
 @interface SBIconController : NSObject
 + (id)sharedInstance;
 - (UIView *)contentView;
@@ -842,6 +855,7 @@ static UIImage *HW18MediaGlyph(int kind, CGFloat size, UIColor *col) {
 @property (nonatomic, assign) NSInteger page;
 @property (nonatomic, assign) NSInteger col;
 @property (nonatomic, assign) NSInteger row;
+@property (nonatomic, assign) BOOL needsAutoPlace;
 - (NSInteger)spanCols;
 - (NSInteger)spanRows;
 - (NSString *)displayLabel;
@@ -879,6 +893,7 @@ static UIImage *HW18MediaGlyph(int kind, CGFloat size, UIColor *col) {
     [d setObject:[NSNumber numberWithInteger:self.page] forKey:@"page"];
     [d setObject:[NSNumber numberWithInteger:self.col] forKey:@"col"];
     [d setObject:[NSNumber numberWithInteger:self.row] forKey:@"row"];
+    if (self.needsAutoPlace) [d setObject:[NSNumber numberWithBool:YES] forKey:@"needsAutoPlace"];
     if (self.photoPath.length > 0) [d setObject:self.photoPath forKey:@"photoPath"];
     return d;
 }
@@ -904,6 +919,8 @@ static UIImage *HW18MediaGlyph(int kind, CGFloat size, UIColor *col) {
     c.col = (cl && [cl respondsToSelector:@selector(integerValue)]) ? [cl integerValue] : 0;
     id rw = [dict objectForKey:@"row"];
     c.row = (rw && [rw respondsToSelector:@selector(integerValue)]) ? [rw integerValue] : 0;
+    id ap = [dict objectForKey:@"needsAutoPlace"];
+    c.needsAutoPlace = (ap && [ap respondsToSelector:@selector(boolValue)]) ? [ap boolValue] : NO;
 
     // Clamp cleanly to 4x4 grid bounds
     NSInteger maxC = 4 - [c spanCols];
@@ -976,6 +993,8 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, assign) NSInteger dragPreviewRow;
 @property (nonatomic, assign) CFAbsoluteTime edgeHoverStart;
 @property (nonatomic, assign) NSInteger edgeHoverDir;
+@property (nonatomic, strong) UIImageView *dragProxyView;
+@property (nonatomic, assign) UIScrollView *dragScrollView;
 
 - (id)initWithConfig:(HW18WidgetConfig *)cfg;
 - (void)applyConfig:(HW18WidgetConfig *)cfg showLabel:(BOOL)showLabel;
@@ -990,6 +1009,9 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, assign) CFAbsoluteTime lastWeatherFetch;
 @property (nonatomic, strong) NSCache *photoCache;
 @property (nonatomic, strong) NSHashTable *trackedListViews;
+@property (nonatomic, strong) NSMutableArray *extraPageViews;
+@property (nonatomic, strong) NSArray *lastPublishedPageCounts;
+@property (nonatomic, assign) BOOL migratedLastPageV103;
 @property (nonatomic, strong) UIView *snapPreviewView;
 @property (nonatomic, assign) BOOL isSavingInternally;
 @property (nonatomic, assign) NSUInteger configVersion;
@@ -1003,11 +1025,14 @@ static HW18Manager *HW18SharedManager(void);
 - (void)refreshAllPagesRelayout:(BOOL)relayoutIcons;
 - (void)refreshAllContent;
 - (void)registerListView:(SBIconListView *)lv;
-- (NSArray *)orderedHomeListViews;
-- (NSInteger)pageIndexForListView:(SBIconListView *)lv;
-- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBIconListView *)lv includeLabel:(BOOL)includeLabel;
-- (void)syncWidgetsInListView:(SBIconListView *)lv;
+- (NSArray *)orderedNativeListViews;
+- (NSArray *)orderedAllPageViews;
+- (NSInteger)pageIndexForPageView:(UIView *)pv;
+- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inPageView:(UIView *)pv includeLabel:(BOOL)includeLabel;
+- (void)syncWidgetsInPageView:(UIView *)pv;
 - (void)reflowIconSubviewsInListView:(SBIconListView *)lv;
+- (CGFloat)minimumScrollContentWidthForScrollView:(UIScrollView *)sv;
+- (NSInteger)minimumPageCountForPageControl:(UIPageControl *)pc;
 - (void)launchBundleIdentifier:(NSString *)bundleID;
 @end
 
@@ -1686,82 +1711,89 @@ static HW18Manager *HW18SharedManager(void);
     if (bid) [HW18SharedManager() launchBundleIdentifier:bid];
 }
 
-#pragma mark - Long-Press Drag-to-Move (Snap to 4x4 Grid + Cross-Page Edge Scroll)
+#pragma mark - Long-Press Drag-to-Move (Freeze-Free Floating Snapshot + Cross-Page Scroll)
+
+- (UIImage *)renderDragSnapshot {
+    CGSize sz = self.bounds.size;
+    if (sz.width < 10.0f || sz.height < 10.0f) return nil;
+    UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (ctx) {
+        [self.layer renderInContext:ctx];
+    }
+    UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return img;
+}
 
 - (void)updateDragPreviewForTouchInHost:(CGPoint)ptInHost hostView:(UIView *)hostView {
     HW18Manager *mgr = HW18SharedManager();
-    NSArray *pages = [mgr orderedHomeListViews];
+    NSArray *pages = [mgr orderedAllPageViews];
     if (pages.count == 0) return;
 
-    Class icCls = NSClassFromString(@"SBIconController");
-    SBIconController *ic = (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) ? [icCls sharedInstance] : nil;
+    UIScrollView *sv = self.dragScrollView;
+    if (!sv) {
+        UIView *firstPV = [pages objectAtIndex:0];
+        if ([firstPV.superview isKindOfClass:[UIScrollView class]]) {
+            sv = (UIScrollView *)firstPV.superview;
+        }
+    }
 
-    // Determine currently visible page by matching scrollView contentOffset or currentRootIconList
+    // Determine currently visible page directly from scrollView contentOffset
     NSInteger curPage = 0;
-    SBIconListView *curLV = nil;
-    if (ic && [ic respondsToSelector:@selector(currentRootIconList)]) {
-        id cur = [ic currentRootIconList];
-        NSUInteger idx = cur ? [pages indexOfObjectIdenticalTo:cur] : NSNotFound;
-        if (idx != NSNotFound) {
-            curPage = (NSInteger)idx;
-            curLV = (SBIconListView *)cur;
-        }
-    }
-    if (!curLV) {
-        SBIconListView *firstLV = [pages objectAtIndex:0];
-        if ([firstLV.superview isKindOfClass:[UIScrollView class]]) {
-            UIScrollView *sv = (UIScrollView *)firstLV.superview;
-            CGFloat bestD = 1e9f;
-            for (NSUInteger i = 0; i < pages.count; i++) {
-                SBIconListView *cand = [pages objectAtIndex:i];
-                CGFloat d = fabsf((float)(cand.frame.origin.x - sv.contentOffset.x));
-                if (d < bestD) {
-                    bestD = d;
-                    curPage = (NSInteger)i;
-                    curLV = cand;
-                }
+    UIView *curPV = [pages objectAtIndex:0];
+    if (sv) {
+        CGFloat bestD = 1e9f;
+        for (NSUInteger i = 0; i < pages.count; i++) {
+            UIView *cand = [pages objectAtIndex:i];
+            CGFloat d = fabsf((float)(cand.frame.origin.x - sv.contentOffset.x));
+            if (d < bestD) {
+                bestD = d;
+                curPage = (NSInteger)i;
+                curPV = cand;
             }
-        } else {
-            curLV = firstLV;
         }
     }
 
-    // Cross-page edge hover detection (left/right 24pt edge for 0.65s)
+    // Cross-page edge hover detection (left/right 26pt edge for 0.60s)
     CGFloat screenW = hostView.bounds.size.width;
     NSInteger dir = 0;
-    if (ptInHost.x < 24.0f) dir = -1;
-    else if (ptInHost.x > screenW - 24.0f) dir = 1;
+    if (ptInHost.x < 26.0f) dir = -1;
+    else if (ptInHost.x > screenW - 26.0f) dir = 1;
 
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (dir != 0) {
+    if (dir != 0 && sv) {
         if (self.edgeHoverDir != dir) {
             self.edgeHoverDir = dir;
             self.edgeHoverStart = now;
-        } else if (now - self.edgeHoverStart >= 0.65) {
-            self.edgeHoverStart = now + 0.35;
+        } else if (now - self.edgeHoverStart >= 0.60) {
+            self.edgeHoverStart = now + 0.45;
             NSInteger targetPage = MAX(0, MIN((NSInteger)pages.count - 1, curPage + dir));
             if (targetPage != curPage) {
-                SBIconListView *targetLV = [pages objectAtIndex:(NSUInteger)targetPage];
-                if (ic && [ic respondsToSelector:@selector(scrollToIconListAtIndex:animate:)]) {
-                    [ic scrollToIconListAtIndex:(int)targetPage animate:YES];
-                } else if ([targetLV.superview isKindOfClass:[UIScrollView class]]) {
-                    UIScrollView *sv = (UIScrollView *)targetLV.superview;
-                    [sv setContentOffset:CGPointMake(targetLV.frame.origin.x, sv.contentOffset.y) animated:YES];
-                }
+                UIView *targetPV = [pages objectAtIndex:(NSUInteger)targetPage];
+                [sv setContentOffset:CGPointMake(targetPV.frame.origin.x, sv.contentOffset.y) animated:YES];
                 curPage = targetPage;
-                curLV = targetLV;
+                curPV = targetPV;
             }
         }
     } else {
         self.edgeHoverDir = 0;
     }
 
-    if (!curLV || ![curLV isKindOfClass:[UIView class]]) return;
+    if (!curPV) return;
 
-    CGPoint centerInLV = [curLV convertPoint:self.center fromView:hostView];
-    CGPoint o00 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:0 Y:0] : CGPointMake(16.0f, 14.0f);
-    CGPoint o10 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:1 Y:0] : CGPointMake(92.0f, 14.0f);
-    CGPoint o01 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:0 Y:1] : CGPointMake(16.0f, 102.0f);
+    CGPoint proxyCenter = self.dragProxyView ? self.dragProxyView.center : ptInHost;
+    CGPoint centerInPV = [curPV convertPoint:proxyCenter fromView:hostView];
+
+    CGPoint o00 = CGPointMake(16.0f, 14.0f);
+    CGPoint o10 = CGPointMake(92.0f, 14.0f);
+    CGPoint o01 = CGPointMake(16.0f, 102.0f);
+    if ([curPV respondsToSelector:@selector(originForIconAtX:Y:)]) {
+        SBIconListView *lv = (SBIconListView *)curPV;
+        o00 = [lv originForIconAtX:0 Y:0];
+        o10 = [lv originForIconAtX:1 Y:0];
+        o01 = [lv originForIconAtX:0 Y:1];
+    }
     CGFloat dx = MAX(60.0f, o10.x - o00.x);
     CGFloat dy = MAX(70.0f, o01.y - o00.y);
 
@@ -1770,7 +1802,6 @@ static HW18Manager *HW18SharedManager(void);
     NSInteger maxC = 4 - spanC;
     NSInteger maxR = 4 - spanR;
 
-    // Pick nearest valid non-overlapping (col, row)
     NSInteger bestC = 0;
     NSInteger bestR = 0;
     CGFloat bestDist = 1e9f;
@@ -1778,10 +1809,10 @@ static HW18Manager *HW18SharedManager(void);
 
     for (NSInteger r = 0; r <= maxR; r++) {
         for (NSInteger c = 0; c <= maxC; c++) {
-            if (![HW18SharedManager() canPlaceWidget:self.config onPage:curPage col:c row:r]) continue;
+            if (![mgr canPlaceWidget:self.config onPage:curPage col:c row:r]) continue;
             CGFloat slotCX = o00.x + ((CGFloat)c + (CGFloat)spanC * 0.5f) * dx - 8.0f;
             CGFloat slotCY = o00.y + ((CGFloat)r + (CGFloat)spanR * 0.5f) * dy - 8.0f;
-            CGFloat d = hypotf((float)(centerInLV.x - slotCX), (float)(centerInLV.y - slotCY));
+            CGFloat d = hypotf((float)(centerInPV.x - slotCX), (float)(centerInPV.y - slotCY));
             if (d < bestDist) {
                 bestDist = d;
                 bestC = c;
@@ -1800,33 +1831,31 @@ static HW18Manager *HW18SharedManager(void);
         tmp.size = self.config.size;
         tmp.col = bestC;
         tmp.row = bestR;
-        CGRect snapInLV = [HW18SharedManager() frameForWidget:tmp inListView:curLV includeLabel:NO];
-        UIView *snap = HW18SharedManager().snapPreviewView;
+        CGRect snapInPV = [mgr frameForWidget:tmp inPageView:curPV includeLabel:NO];
+        UIView *snap = mgr.snapPreviewView;
         if (!snap) {
-            snap = [[UIView alloc] initWithFrame:snapInLV];
+            snap = [[UIView alloc] initWithFrame:snapInPV];
             snap.tag = kHW18SnapViewTag;
             snap.userInteractionEnabled = NO;
-            snap.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.16f];
+            snap.backgroundColor = [UIColor colorWithWhite:1.0f alpha:0.18f];
             snap.layer.cornerRadius = 20.0f;
             snap.layer.borderWidth = 1.5f;
-            snap.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.65f].CGColor;
-            HW18SharedManager().snapPreviewView = snap;
+            snap.layer.borderColor = [UIColor colorWithWhite:1.0f alpha:0.72f].CGColor;
+            mgr.snapPreviewView = snap;
         }
-        if (snap.superview != curLV) {
+        if (snap.superview != curPV) {
             [snap removeFromSuperview];
-            [curLV insertSubview:snap atIndex:0];
+            [curPV addSubview:snap];
         }
         snap.hidden = NO;
         [UIView animateWithDuration:0.14 animations:^{
-            snap.frame = snapInLV;
+            snap.frame = snapInPV;
         }];
     }
 }
 
 - (void)onWidgetLongPress:(UILongPressGestureRecognizer *)lp {
-    Class icCls = NSClassFromString(@"SBIconController");
-    SBIconController *ic = (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) ? [icCls sharedInstance] : nil;
-    UIView *hostView = (ic && [ic respondsToSelector:@selector(contentView)]) ? [ic contentView] : self.window;
+    UIView *hostView = self.window;
     if (!hostView) return;
 
     CGPoint pt = [lp locationInView:hostView];
@@ -1837,33 +1866,63 @@ static HW18Manager *HW18SharedManager(void);
         self.dragPreviewCol = self.config.col;
         self.dragPreviewRow = self.config.row;
 
+        // Lock Home Screen scroll view during drag so it never steals touches
+        UIScrollView *sv = nil;
+        UIView *p = self.superview;
+        while (p) {
+            if ([p isKindOfClass:[UIScrollView class]]) {
+                sv = (UIScrollView *)p;
+                break;
+            }
+            p = p.superview;
+        }
+        self.dragScrollView = sv;
+        if (sv) sv.scrollEnabled = NO;
+
+        // Float a lightweight snapshot proxy in window while keeping self in-place (NEVER reparent self -> zero iOS 6 gesture freeze!)
         CGRect frameInHost = [hostView convertRect:self.frame fromView:self.superview];
-        [self removeFromSuperview];
-        self.frame = frameInHost;
-        [hostView addSubview:self];
-        [hostView bringSubviewToFront:self];
+        UIImage *snapImg = [self renderDragSnapshot];
+        UIImageView *proxy = [[UIImageView alloc] initWithFrame:frameInHost];
+        proxy.image = snapImg;
+        proxy.userInteractionEnabled = NO;
+        proxy.layer.shadowColor = [UIColor blackColor].CGColor;
+        proxy.layer.shadowOpacity = 0.40f;
+        proxy.layer.shadowRadius = 14.0f;
+        proxy.layer.shadowOffset = CGSizeMake(0.0f, 8.0f);
+        [hostView addSubview:proxy];
+        self.dragProxyView = proxy;
 
-        self.dragTouchOffset = CGPointMake(pt.x - self.center.x, pt.y - self.center.y);
+        self.dragTouchOffset = CGPointMake(pt.x - proxy.center.x, pt.y - proxy.center.y);
+        self.alpha = 0.02f;
 
-        [UIView animateWithDuration:0.16 animations:^{
-            self.transform = CGAffineTransformMakeScale(1.04f, 1.04f);
-            self.alpha = 0.94f;
+        [UIView animateWithDuration:0.15 animations:^{
+            proxy.transform = CGAffineTransformMakeScale(1.04f, 1.04f);
+            proxy.alpha = 0.94f;
         }];
         [self updateDragPreviewForTouchInHost:pt hostView:hostView];
     } else if (lp.state == UIGestureRecognizerStateChanged) {
-        if (!self.isDragging) return;
-        self.center = CGPointMake(pt.x - self.dragTouchOffset.x, pt.y - self.dragTouchOffset.y);
+        if (!self.isDragging || !self.dragProxyView) return;
+        self.dragProxyView.center = CGPointMake(pt.x - self.dragTouchOffset.x, pt.y - self.dragTouchOffset.y);
         [self updateDragPreviewForTouchInHost:pt hostView:hostView];
     } else if (lp.state == UIGestureRecognizerStateEnded || lp.state == UIGestureRecognizerStateCancelled || lp.state == UIGestureRecognizerStateFailed) {
         if (!self.isDragging) return;
         self.isDragging = NO;
         self.edgeHoverDir = 0;
 
+        if (self.dragScrollView) {
+            self.dragScrollView.scrollEnabled = YES;
+            self.dragScrollView = nil;
+        }
+        if (self.dragProxyView) {
+            [self.dragProxyView removeFromSuperview];
+            self.dragProxyView = nil;
+        }
         UIView *snap = HW18SharedManager().snapPreviewView;
         if (snap) {
             [snap removeFromSuperview];
             snap.hidden = YES;
         }
+        self.alpha = 1.0f;
 
         if (lp.state == UIGestureRecognizerStateEnded) {
             self.config.page = self.dragPreviewPage;
@@ -1871,10 +1930,6 @@ static HW18Manager *HW18SharedManager(void);
             self.config.row  = self.dragPreviewRow;
             [HW18SharedManager() savePrefsToDisk];
         }
-
-        self.transform = CGAffineTransformIdentity;
-        self.alpha = 1.0f;
-        [self removeFromSuperview];
         [HW18SharedManager() refreshAllPagesRelayout:YES];
     }
 }
@@ -1903,6 +1958,7 @@ static HW18Manager *HW18SharedManager(void);
         self.photoCache = [[NSCache alloc] init];
         self.photoCache.countLimit = 8;
         self.trackedListViews = [NSHashTable weakObjectsHashTable];
+        self.extraPageViews = [NSMutableArray array];
         [self reloadPrefsFromDisk];
         self.cachedWeather = HW18LoadWeatherData();
         self.lastWeatherFetch = CFAbsoluteTimeGetCurrent();
@@ -1913,9 +1969,10 @@ static HW18Manager *HW18SharedManager(void);
 - (void)reloadPrefsFromDisk {
     NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:kHW18PrefsPath];
     if (!prefs) {
-        // First install default: 1 enabled 4x2 Weather widget at top of Page 1
+        // First install default: 1 enabled 4x2 Weather widget, auto-placed onto last page (or new page if full)
         self.masterEnabled = YES;
         self.showLabels = YES;
+        self.migratedLastPageV103 = YES;
         HW18WidgetConfig *defW = [[HW18WidgetConfig alloc] init];
         defW.widgetId = @"w_weather_default";
         defW.type = @"weather";
@@ -1925,6 +1982,7 @@ static HW18Manager *HW18SharedManager(void);
         defW.page = 0;
         defW.col = 0;
         defW.row = 0;
+        defW.needsAutoPlace = YES;
         self.widgets = [NSMutableArray arrayWithObject:defW];
         [self savePrefsToDisk];
         return;
@@ -1934,6 +1992,10 @@ static HW18Manager *HW18SharedManager(void);
     self.masterEnabled = (enObj && [enObj respondsToSelector:@selector(boolValue)]) ? [enObj boolValue] : YES;
     id lbObj = [prefs objectForKey:@"showLabels"];
     self.showLabels = (lbObj && [lbObj respondsToSelector:@selector(boolValue)]) ? [lbObj boolValue] : YES;
+    id migObj = [prefs objectForKey:@"migratedLastPageV103"];
+    self.migratedLastPageV103 = (migObj && [migObj respondsToSelector:@selector(boolValue)]) ? [migObj boolValue] : NO;
+    id pcObj = [prefs objectForKey:@"springboardPageIconCounts"];
+    if ([pcObj isKindOfClass:[NSArray class]]) self.lastPublishedPageCounts = (NSArray *)pcObj;
 
     [self.widgets removeAllObjects];
     NSArray *arr = [prefs objectForKey:@"widgets"];
@@ -1957,6 +2019,10 @@ static HW18Manager *HW18SharedManager(void);
     NSMutableDictionary *root = [NSMutableDictionary dictionary];
     [root setObject:[NSNumber numberWithBool:self.masterEnabled] forKey:@"enabled"];
     [root setObject:[NSNumber numberWithBool:self.showLabels] forKey:@"showLabels"];
+    [root setObject:[NSNumber numberWithBool:self.migratedLastPageV103] forKey:@"migratedLastPageV103"];
+    if (self.lastPublishedPageCounts.count > 0) {
+        [root setObject:self.lastPublishedPageCounts forKey:@"springboardPageIconCounts"];
+    }
     [root setObject:arr forKey:@"widgets"];
     [root writeToFile:kHW18PrefsPath atomically:YES];
     self.isSavingInternally = NO;
@@ -2020,7 +2086,7 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     }
 }
 
-- (NSArray *)orderedHomeListViews {
+- (NSArray *)orderedNativeListViews {
     NSMutableArray *found = [NSMutableArray array];
 
     // 1. Collect from tracked list views and their superview (SBIconScrollView holds ALL pages!)
@@ -2036,7 +2102,7 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
         }
     }
 
-    // 2. Fallback: discover directly from SBIconController (works immediately on boot before layout!)
+    // 2. Fallback: discover directly from SBIconController
     if (found.count == 0) {
         Class icCls = NSClassFromString(@"SBIconController");
         if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
@@ -2070,16 +2136,235 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     return found;
 }
 
-- (NSInteger)pageIndexForListView:(SBIconListView *)lv {
-    if (!HW18IsHomePageListView(lv)) return -1;
-    [self registerListView:lv];
-    NSArray *ordered = [self orderedHomeListViews];
-    NSUInteger idx = [ordered indexOfObjectIdenticalTo:lv];
+- (NSInteger)appIconCountOnListView:(SBIconListView *)lv {
+    if (!lv) return 0;
+    SBIconListModel *m = [lv respondsToSelector:@selector(model)] ? [lv model] : nil;
+    if (m && [m respondsToSelector:@selector(icons)]) {
+        NSArray *icons = [m icons];
+        if ([icons isKindOfClass:[NSArray class]]) return (NSInteger)icons.count;
+    }
+    Class ivCls = NSClassFromString(@"SBIconView");
+    NSInteger cnt = 0;
+    if (ivCls) {
+        for (UIView *sub in lv.subviews) {
+            if ([sub isKindOfClass:ivCls]) cnt++;
+        }
+    }
+    return cnt;
+}
+
+- (void)publishPageIconCountsFromNativeLists:(NSArray *)nativeLists {
+    if (nativeLists.count == 0) return;
+    NSMutableArray *counts = [NSMutableArray array];
+    for (SBIconListView *lv in nativeLists) {
+        [counts addObject:[NSNumber numberWithInteger:[self appIconCountOnListView:lv]]];
+    }
+    if (!self.lastPublishedPageCounts || ![self.lastPublishedPageCounts isEqualToArray:counts]) {
+        self.lastPublishedPageCounts = counts;
+        [self savePrefsToDisk];
+    }
+}
+
+- (void)autoPlaceWidgetOnLastOrNewPage:(HW18WidgetConfig *)cfg nativeLists:(NSArray *)nativeLists {
+    NSInteger nativeCount = (NSInteger)nativeLists.count;
+    NSInteger maxOtherPage = MAX(0, nativeCount - 1);
+    for (HW18WidgetConfig *other in self.widgets) {
+        if (other == cfg || !other.enabled) continue;
+        if (other.page > maxOtherPage) maxOtherPage = other.page;
+    }
+    NSInteger lastPage = maxOtherPage;
+    NSInteger appIcons = (lastPage >= 0 && lastPage < nativeCount)
+        ? [self appIconCountOnListView:[nativeLists objectAtIndex:(NSUInteger)lastPage]]
+        : 0;
+
+    // Count widget cells already occupied on lastPage
+    BOOL occ[4][4];
+    [self computeOccupiedGrid:occ forPage:lastPage excludingWidgetId:cfg.widgetId];
+    NSInteger occWidgetCells = 0;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            if (occ[r][c]) occWidgetCells++;
+        }
+    }
+
+    NSInteger spanC = [cfg spanCols];
+    NSInteger spanR = [cfg spanRows];
+    NSInteger needCells = spanC * spanR;
+    BOOL placedOnLast = NO;
+
+    if (appIcons + occWidgetCells + needCells <= 16) {
+        // Prefer placing below existing app rows when apps occupy the top rows, else top-left
+        NSInteger appRows = (appIcons + 3) / 4;
+        NSInteger prefRowOrder[3] = { 0, 2, 1 };
+        if (appRows >= 1 && appRows <= 2) {
+            prefRowOrder[0] = 2; prefRowOrder[1] = 0; prefRowOrder[2] = 1;
+        }
+        for (int ri = 0; ri < 3 && !placedOnLast; ri++) {
+            NSInteger r = prefRowOrder[ri];
+            if (r + spanR > 4) continue;
+            for (NSInteger c = 0; c <= 4 - spanC && !placedOnLast; c += 2) {
+                if ([self canPlaceWidget:cfg onPage:lastPage col:c row:r]) {
+                    cfg.page = lastPage;
+                    cfg.col = c;
+                    cfg.row = r;
+                    placedOnLast = YES;
+                }
+            }
+        }
+    }
+
+    if (!placedOnLast) {
+        // Not enough room on last page -> create a brand-new page!
+        cfg.page = lastPage + 1;
+        cfg.col = 0;
+        cfg.row = 0;
+    }
+    cfg.needsAutoPlace = NO;
+}
+
+- (void)processAutoPlaceAndMigration:(NSArray *)nativeLists {
+    if (nativeLists.count == 0) return;
+    BOOL changed = NO;
+
+    // One-time v1.0.3 migration: if upgrade from v1.0.2 left default Weather widget overlapping a full Page 1, move it cleanly!
+    if (!self.migratedLastPageV103) {
+        self.migratedLastPageV103 = YES;
+        changed = YES;
+        for (HW18WidgetConfig *cfg in self.widgets) {
+            if (cfg.enabled && cfg.page == 0 && [cfg.widgetId isEqualToString:@"w_weather_default"]) {
+                NSInteger p0Icons = [self appIconCountOnListView:[nativeLists objectAtIndex:0]];
+                if (p0Icons + ([cfg spanCols] * [cfg spanRows]) > 16) {
+                    cfg.needsAutoPlace = YES;
+                }
+            }
+        }
+    }
+
+    for (HW18WidgetConfig *cfg in self.widgets) {
+        if (cfg.needsAutoPlace) {
+            [self autoPlaceWidgetOnLastOrNewPage:cfg nativeLists:nativeLists];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        [self savePrefsToDisk];
+    }
+}
+
+- (NSInteger)maxEnabledWidgetPage {
+    if (!self.masterEnabled) return -1;
+    NSInteger maxP = -1;
+    for (HW18WidgetConfig *cfg in self.widgets) {
+        if (cfg.enabled && cfg.page > maxP) maxP = cfg.page;
+    }
+    return maxP;
+}
+
+- (void)ensureExtraPagesForNativeLists:(NSArray *)nativeLists {
+    if (nativeLists.count == 0) return;
+    SBIconListView *firstLV = [nativeLists objectAtIndex:0];
+    SBIconListView *lastLV  = [nativeLists lastObject];
+    if (![firstLV.superview isKindOfClass:[UIScrollView class]]) return;
+    UIScrollView *sv = (UIScrollView *)firstLV.superview;
+
+    NSInteger nativeCount = (NSInteger)nativeLists.count;
+    NSInteger maxWPage = [self maxEnabledWidgetPage];
+    NSInteger neededExtra = (maxWPage >= nativeCount) ? (maxWPage - nativeCount + 1) : 0;
+
+    CGFloat pageW = MAX(320.0f, firstLV.bounds.size.width);
+    CGFloat pageH = MAX(340.0f, firstLV.bounds.size.height);
+    CGFloat pageY = firstLV.frame.origin.y;
+    CGFloat baseX = lastLV.frame.origin.x + pageW;
+
+    while ((NSInteger)self.extraPageViews.count > neededExtra) {
+        HW18ExtraPageView *stale = [self.extraPageViews lastObject];
+        [stale removeFromSuperview];
+        [self.extraPageViews removeLastObject];
+    }
+    while ((NSInteger)self.extraPageViews.count < neededExtra) {
+        HW18ExtraPageView *ep = [[HW18ExtraPageView alloc] initWithFrame:CGRectZero];
+        ep.backgroundColor = [UIColor clearColor];
+        ep.userInteractionEnabled = YES;
+        [self.extraPageViews addObject:ep];
+        [sv addSubview:ep];
+    }
+
+    for (NSInteger i = 0; i < (NSInteger)self.extraPageViews.count; i++) {
+        HW18ExtraPageView *ep = [self.extraPageViews objectAtIndex:(NSUInteger)i];
+        ep.pageIndex = nativeCount + i;
+        CGRect f = CGRectMake(baseX + (CGFloat)i * pageW, pageY, pageW, pageH);
+        if (!CGRectEqualToRect(ep.frame, f)) ep.frame = f;
+        if (ep.superview != sv) [sv addSubview:ep];
+    }
+
+    // Ensure scrollView contentSize covers every extra page
+    if (neededExtra > 0) {
+        CGFloat wantW = baseX + (CGFloat)neededExtra * pageW;
+        if (sv.contentSize.width < wantW - 0.5f) {
+            sv.contentSize = CGSizeMake(wantW, sv.contentSize.height);
+        }
+    }
+
+    // Sync SBIconListPageControl dot count
+    UIView *root = sv.superview;
+    if (root) {
+        NSInteger totalPages = nativeCount + neededExtra;
+        for (UIView *sub in root.subviews) {
+            if ([sub isKindOfClass:[UIPageControl class]]) {
+                UIPageControl *pc = (UIPageControl *)sub;
+                if (pc.numberOfPages < totalPages) {
+                    pc.numberOfPages = totalPages;
+                }
+            }
+        }
+    }
+}
+
+- (CGFloat)minimumScrollContentWidthForScrollView:(UIScrollView *)sv {
+    if (!sv || !self.masterEnabled) return 0.0f;
+    NSArray *natives = [self orderedNativeListViews];
+    if (natives.count == 0) return 0.0f;
+    SBIconListView *firstLV = [natives objectAtIndex:0];
+    if (firstLV.superview != sv) return 0.0f;
+    NSInteger nativeCount = (NSInteger)natives.count;
+    NSInteger maxWPage = [self maxEnabledWidgetPage];
+    if (maxWPage < nativeCount) return 0.0f;
+    SBIconListView *lastLV = [natives lastObject];
+    CGFloat pageW = MAX(320.0f, firstLV.bounds.size.width);
+    return lastLV.frame.origin.x + pageW * (CGFloat)(maxWPage - nativeCount + 2);
+}
+
+- (NSInteger)minimumPageCountForPageControl:(UIPageControl *)pc {
+    if (!pc || !self.masterEnabled) return 0;
+    NSInteger maxWPage = [self maxEnabledWidgetPage];
+    if (maxWPage < 0) return 0;
+    return maxWPage + 1;
+}
+
+- (NSArray *)orderedAllPageViews {
+    NSArray *natives = [self orderedNativeListViews];
+    [self ensureExtraPagesForNativeLists:natives];
+    NSMutableArray *all = [NSMutableArray arrayWithArray:natives];
+    for (HW18ExtraPageView *ep in self.extraPageViews) {
+        [all addObject:ep];
+    }
+    return all;
+}
+
+- (NSInteger)pageIndexForPageView:(UIView *)pv {
+    if (!pv) return -1;
+    if ([pv isKindOfClass:[HW18ExtraPageView class]]) {
+        return ((HW18ExtraPageView *)pv).pageIndex;
+    }
+    if (!HW18IsHomePageListView(pv)) return -1;
+    [self registerListView:(SBIconListView *)pv];
+    NSArray *ordered = [self orderedNativeListViews];
+    NSUInteger idx = [ordered indexOfObjectIdenticalTo:pv];
     if (idx != NSNotFound) return (NSInteger)idx;
     return -1;
 }
 
-- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBIconListView *)lv includeLabel:(BOOL)includeLabel {
+- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inPageView:(UIView *)pv includeLabel:(BOOL)includeLabel {
     NSInteger sc = [cfg spanCols];
     NSInteger sr = [cfg spanRows];
     NSInteger c0 = MAX(0, MIN(4 - sc, cfg.col));
@@ -2087,11 +2372,18 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     NSInteger c1 = c0 + sc - 1;
     NSInteger r1 = r0 + sr - 1;
 
-    CGPoint p0 = [lv respondsToSelector:@selector(originForIconAtX:Y:)]
-        ? [lv originForIconAtX:(unsigned int)c0 Y:(unsigned int)r0]
+    // For extra virtual pages, borrow exact icon-grid origins from native Page 1!
+    UIView *metricLV = pv;
+    if (![metricLV respondsToSelector:@selector(originForIconAtX:Y:)]) {
+        NSArray *natives = [self orderedNativeListViews];
+        if (natives.count > 0) metricLV = [natives objectAtIndex:0];
+    }
+
+    CGPoint p0 = [metricLV respondsToSelector:@selector(originForIconAtX:Y:)]
+        ? [(SBIconListView *)metricLV originForIconAtX:(unsigned int)c0 Y:(unsigned int)r0]
         : CGPointMake(16.0f + c0 * 76.0f, 14.0f + r0 * 88.0f);
-    CGPoint p1 = [lv respondsToSelector:@selector(originForIconAtX:Y:)]
-        ? [lv originForIconAtX:(unsigned int)c1 Y:(unsigned int)r1]
+    CGPoint p1 = [metricLV respondsToSelector:@selector(originForIconAtX:Y:)]
+        ? [(SBIconListView *)metricLV originForIconAtX:(unsigned int)c1 Y:(unsigned int)r1]
         : CGPointMake(16.0f + c1 * 76.0f, 14.0f + r1 * 88.0f);
     CGFloat iconSide = 59.0f;
     CGFloat x = p0.x;
@@ -2104,7 +2396,7 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
 
 - (void)reflowIconSubviewsInListView:(SBIconListView *)lv {
     if (!HW18IsHomePageListView(lv)) return;
-    NSInteger page = [self pageIndexForListView:lv];
+    NSInteger page = [self pageIndexForPageView:lv];
     if (page < 0) return;
 
     BOOL occ[4][4];
@@ -2150,15 +2442,15 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     }
 }
 
-- (void)syncWidgetsInListView:(SBIconListView *)lv {
-    if (!HW18IsHomePageListView(lv)) return;
-    [self registerListView:lv];
-    NSInteger page = [self pageIndexForListView:lv];
+- (void)syncWidgetsInPageView:(UIView *)pv {
+    if (!pv) return;
+    if (HW18IsHomePageListView(pv)) [self registerListView:(SBIconListView *)pv];
+    NSInteger page = [self pageIndexForPageView:pv];
     if (page < 0) return;
 
     NSArray *want = [self enabledWidgetsForPage:page];
     NSMutableDictionary *existingById = [NSMutableDictionary dictionary];
-    for (UIView *sub in [lv.subviews copy]) {
+    for (UIView *sub in [pv.subviews copy]) {
         if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
             HW18WidgetCardView *card = (HW18WidgetCardView *)sub;
             if (card.isDragging) continue;
@@ -2174,13 +2466,13 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     for (HW18WidgetConfig *cfg in want) {
         [keptIds addObject:cfg.widgetId];
         HW18WidgetCardView *card = [existingById objectForKey:cfg.widgetId];
-        CGRect targetF = [self frameForWidget:cfg inListView:lv includeLabel:YES];
+        CGRect targetF = [self frameForWidget:cfg inPageView:pv includeLabel:YES];
         if (!card) {
             card = [[HW18WidgetCardView alloc] initWithConfig:cfg];
             card.tag = kHW18WidgetTagBase;
             card.appliedVersion = self.configVersion;
             card.frame = targetF;
-            [lv addSubview:card];
+            [pv addSubview:card];
         } else {
             if (!CGRectEqualToRect(card.frame, targetF)) card.frame = targetF;
             if (card.appliedVersion != self.configVersion) {
@@ -2196,7 +2488,29 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
             [stale removeFromSuperview];
         }
     }
-    [self reflowIconSubviewsInListView:lv];
+
+    if (HW18IsHomePageListView(pv)) {
+        [self reflowIconSubviewsInListView:(SBIconListView *)pv];
+        // Ensure widgets are ALWAYS above any SBIconView (guarded so zero layoutSubviews recursion!)
+        Class iconViewCls = NSClassFromString(@"SBIconView");
+        if (iconViewCls && want.count > 0) {
+            NSInteger highestIconIdx = -1;
+            NSArray *subs = pv.subviews;
+            for (NSInteger i = 0; i < (NSInteger)subs.count; i++) {
+                if ([[subs objectAtIndex:(NSUInteger)i] isKindOfClass:iconViewCls]) highestIconIdx = i;
+            }
+            if (highestIconIdx >= 0) {
+                for (UIView *sub in [subs copy]) {
+                    if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
+                        NSUInteger wIdx = [pv.subviews indexOfObjectIdenticalTo:sub];
+                        if (wIdx != NSNotFound && (NSInteger)wIdx < highestIconIdx) {
+                            [pv bringSubviewToFront:sub];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 - (void)refreshAllPagesRelayout:(BOOL)relayoutIcons {
@@ -2206,13 +2520,20 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
         self.lastWeatherFetch = now;
     }
 
-    NSArray *allLists = [self orderedHomeListViews];
-    for (SBIconListView *lv in allLists) {
+    NSArray *natives = [self orderedNativeListViews];
+    [self publishPageIconCountsFromNativeLists:natives];
+    [self processAutoPlaceAndMigration:natives];
+    [self ensureExtraPagesForNativeLists:natives];
+
+    for (SBIconListView *lv in natives) {
         if (relayoutIcons) {
             if ([lv respondsToSelector:@selector(setIconsNeedLayout)]) [lv setIconsNeedLayout];
             if ([lv respondsToSelector:@selector(layoutIconsNow)]) [lv layoutIconsNow];
         }
-        [self syncWidgetsInListView:lv];
+        [self syncWidgetsInPageView:lv];
+    }
+    for (HW18ExtraPageView *ep in self.extraPageViews) {
+        [self syncWidgetsInPageView:ep];
     }
 }
 
@@ -2222,8 +2543,8 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
         self.cachedWeather = HW18LoadWeatherData();
         self.lastWeatherFetch = now;
     }
-    for (SBIconListView *lv in [self orderedHomeListViews]) {
-        for (UIView *sub in lv.subviews) {
+    for (UIView *pv in [self orderedAllPageViews]) {
+        for (UIView *sub in pv.subviews) {
             if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
                 [(HW18WidgetCardView *)sub refreshContentWithWeather:self.cachedWeather];
             }
@@ -2273,7 +2594,7 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
     if (HW18IsHomePageListView(self)) {
         HW18Manager *mgr = HW18SharedManager();
         if (mgr.masterEnabled && index >= 0) {
-            NSInteger page = [mgr pageIndexForListView:self];
+            NSInteger page = [mgr pageIndexForPageView:self];
             if (page >= 0) {
                 BOOL occ[4][4];
                 [mgr computeOccupiedGrid:occ forPage:page excludingWidgetId:nil];
@@ -2321,15 +2642,37 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 - (void)layoutIconsNow {
     %orig;
     if (HW18IsHomePageListView(self)) {
-        [HW18SharedManager() syncWidgetsInListView:self];
+        [HW18SharedManager() syncWidgetsInPageView:self];
     }
 }
 
 - (void)layoutSubviews {
     %orig;
     if (HW18IsHomePageListView(self)) {
-        [HW18SharedManager() syncWidgetsInListView:self];
+        [HW18SharedManager() syncWidgetsInPageView:self];
     }
+}
+
+%end
+
+%hook SBIconScrollView
+
+- (void)setContentSize:(CGSize)size {
+    CGFloat minW = [HW18SharedManager() minimumScrollContentWidthForScrollView:self];
+    if (minW > size.width) {
+        size.width = minW;
+    }
+    %orig(size);
+}
+
+%end
+
+%hook SBIconListPageControl
+
+- (void)setNumberOfPages:(NSInteger)pages {
+    NSInteger minP = [HW18SharedManager() minimumPageCountForPageControl:self];
+    if (minP > pages) pages = minP;
+    %orig(pages);
 }
 
 %end

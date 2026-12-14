@@ -38,6 +38,7 @@ static NSMutableDictionary *HW18LoadPrefsRoot(void) {
         [defW setObject:[NSNumber numberWithInteger:0] forKey:@"page"];
         [defW setObject:[NSNumber numberWithInteger:0] forKey:@"col"];
         [defW setObject:[NSNumber numberWithInteger:0] forKey:@"row"];
+        [defW setObject:[NSNumber numberWithBool:YES] forKey:@"needsAutoPlace"];
         [root setObject:[NSMutableArray arrayWithObject:defW] forKey:@"widgets"];
     }
 
@@ -211,15 +212,11 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
             [seg addTarget:self action:@selector(onThemeChanged:) forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = seg;
         } else if (indexPath.row == 4) {
-            cell.textLabel.text = @"Trang";
-            NSArray *items = [NSArray arrayWithObjects:@"1", @"2", @"3", @"4", nil];
-            UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
-            seg.segmentedControlStyle = UISegmentedControlStyleBar;
-            seg.frame = CGRectMake(0.0f, 0.0f, 168.0f, 29.0f);
-            NSInteger pg = [(NSNumber *)[self.widgetDict objectForKey:@"page"] integerValue];
-            seg.selectedSegmentIndex = MAX(0, MIN(3, pg));
-            [seg addTarget:self action:@selector(onPageChanged:) forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = seg;
+            cell.selectionStyle = UITableViewCellSelectionStyleBlue;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.textLabel.text = @"Trang hi\u1ec3n th\u1ecb";
+            NSInteger pg = [(NSNumber *)[self.widgetDict objectForKey:@"page"] integerValue] + 1;
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"Trang %ld", (long)pg];
         }
         return cell;
     }
@@ -255,6 +252,31 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
                                              destructiveButtonTitle:nil
                                                   otherButtonTitles:@"Th\u1eddi ti\u1ebft", @"\u1ea2nh", @"L\u1ecbch", @"Pin", @"Nh\u1ea1c", nil];
         sheet.tag = 101;
+        [sheet showInView:self.view];
+        return;
+    }
+    if (indexPath.section == 0 && indexPath.row == 4) {
+        NSArray *sbCounts = [self.prefsRoot objectForKey:@"springboardPageIconCounts"];
+        NSInteger maxPg = [sbCounts isKindOfClass:[NSArray class]] ? (NSInteger)sbCounts.count : 3;
+        NSArray *wArr = [self.prefsRoot objectForKey:@"widgets"];
+        for (NSDictionary *wd in wArr) {
+            NSInteger wp = [(NSNumber *)[wd objectForKey:@"page"] integerValue] + 1;
+            if (wp > maxPg) maxPg = wp;
+        }
+        NSInteger offerPages = MAX(4, MIN(8, maxPg + 1));
+        UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"Ch\u1ecdn trang hi\u1ec3n th\u1ecb"
+                                                           delegate:self
+                                                  cancelButtonTitle:nil
+                                             destructiveButtonTitle:nil
+                                                  otherButtonTitles:nil];
+        for (NSInteger p = 1; p <= offerPages; p++) {
+            NSString *lbl = (p == offerPages && p > maxPg)
+                ? [NSString stringWithFormat:@"Trang %ld (Trang m\u1edbi)", (long)p]
+                : [NSString stringWithFormat:@"Trang %ld", (long)p];
+            [sheet addButtonWithTitle:lbl];
+        }
+        sheet.cancelButtonIndex = [sheet addButtonWithTitle:@"H\u1ee7y"];
+        sheet.tag = 103;
         [sheet showInView:self.view];
         return;
     }
@@ -310,6 +332,12 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
             NSString *chosen = [types objectAtIndex:(NSUInteger)buttonIndex];
             [self.widgetDict setObject:chosen forKey:@"type"];
             self.title = [NSString stringWithFormat:@"S\u1eeda %@", HW18TypeDisplayName(chosen)];
+            [self commitChangesAndReload:YES];
+        }
+    } else if (actionSheet.tag == 103) {
+        if (buttonIndex >= 0 && buttonIndex != actionSheet.cancelButtonIndex) {
+            [self.widgetDict setObject:[NSNumber numberWithInteger:buttonIndex] forKey:@"page"];
+            [self.widgetDict removeObjectForKey:@"needsAutoPlace"];
             [self commitChangesAndReload:YES];
         }
     } else if (actionSheet.tag == 102) {
@@ -544,28 +572,59 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
             NSString *sz = [defSizes objectAtIndex:(NSUInteger)buttonIndex];
             NSString *wid = [NSString stringWithFormat:@"w_%@_%ld", tp, (long)time(NULL)];
 
-            // Find first non-overlapping slot on pages 0..3
-            NSInteger chosenPage = 0, chosenCol = 0, chosenRow = 0;
-            NSInteger spanC = [sz isEqualToString:@"4x2"] ? 4 : 2;
-            BOOL placed = NO;
+            // Place new widget on the LAST page if there is space (accounting for app icons + existing widgets);
+            // otherwise create a brand-new page!
             NSMutableArray *widgets = [self widgetsArray];
-            for (NSInteger pg = 0; pg < 4 && !placed; pg++) {
-                BOOL occ[4][4];
-                for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) occ[r][c] = NO;
-                for (NSDictionary *ex in widgets) {
-                    id enObj = [ex objectForKey:@"enabled"];
-                    if (enObj && [enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue]) continue;
-                    if ([(NSNumber *)[ex objectForKey:@"page"] integerValue] != pg) continue;
-                    NSInteger esc = [[ex objectForKey:@"size"] isEqualToString:@"4x2"] ? 4 : 2;
-                    NSInteger ec = [(NSNumber *)[ex objectForKey:@"col"] integerValue];
-                    NSInteger er = [(NSNumber *)[ex objectForKey:@"row"] integerValue];
-                    for (NSInteger r = er; r < er + 2 && r < 4; r++) {
-                        for (NSInteger c = ec; c < ec + esc && c < 4; c++) {
-                            if (r >= 0 && c >= 0) occ[r][c] = YES;
+            NSArray *sbCounts = [self.prefsRoot objectForKey:@"springboardPageIconCounts"];
+            NSInteger nativePages = ([sbCounts isKindOfClass:[NSArray class]] && sbCounts.count > 0) ? (NSInteger)sbCounts.count : 0;
+
+            NSInteger lastPage = MAX(0, nativePages - 1);
+            for (NSDictionary *ex in widgets) {
+                id enObj = [ex objectForKey:@"enabled"];
+                if (enObj && [enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue]) continue;
+                NSInteger ep = [(NSNumber *)[ex objectForKey:@"page"] integerValue];
+                if (ep > lastPage) lastPage = ep;
+            }
+
+            NSInteger spanC = [sz isEqualToString:@"4x2"] ? 4 : 2;
+            NSInteger needCells = spanC * 2;
+            NSInteger appIconsOnLast = (lastPage >= 0 && lastPage < nativePages)
+                ? [(NSNumber *)[sbCounts objectAtIndex:(NSUInteger)lastPage] integerValue]
+                : 0;
+
+            BOOL occ[4][4];
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) occ[r][c] = NO;
+            NSInteger occWidgetCells = 0;
+            for (NSDictionary *ex in widgets) {
+                id enObj = [ex objectForKey:@"enabled"];
+                if (enObj && [enObj respondsToSelector:@selector(boolValue)] && ![enObj boolValue]) continue;
+                if ([(NSNumber *)[ex objectForKey:@"page"] integerValue] != lastPage) continue;
+                NSInteger esc = [[ex objectForKey:@"size"] isEqualToString:@"4x2"] ? 4 : 2;
+                NSInteger ec = [(NSNumber *)[ex objectForKey:@"col"] integerValue];
+                NSInteger er = [(NSNumber *)[ex objectForKey:@"row"] integerValue];
+                for (NSInteger r = er; r < er + 2 && r < 4; r++) {
+                    for (NSInteger c = ec; c < ec + esc && c < 4; c++) {
+                        if (r >= 0 && c >= 0 && !occ[r][c]) {
+                            occ[r][c] = YES;
+                            occWidgetCells++;
                         }
                     }
                 }
-                for (NSInteger r = 0; r <= 2 && !placed; r += 2) {
+            }
+
+            NSInteger chosenPage = lastPage;
+            NSInteger chosenCol = 0;
+            NSInteger chosenRow = 0;
+            BOOL placed = NO;
+
+            if (nativePages > 0 && (appIconsOnLast + occWidgetCells + needCells <= 16)) {
+                NSInteger appRows = (appIconsOnLast + 3) / 4;
+                NSInteger prefRowOrder[3] = { 0, 2, 1 };
+                if (appRows >= 1 && appRows <= 2) {
+                    prefRowOrder[0] = 2; prefRowOrder[1] = 0; prefRowOrder[2] = 1;
+                }
+                for (int ri = 0; ri < 3 && !placed; ri++) {
+                    NSInteger r = prefRowOrder[ri];
                     for (NSInteger c = 0; c <= 4 - spanC && !placed; c += 2) {
                         BOOL ok = YES;
                         for (NSInteger rr = r; rr < r + 2; rr++) {
@@ -574,11 +633,20 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
                             }
                         }
                         if (ok) {
-                            chosenPage = pg; chosenCol = c; chosenRow = r;
+                            chosenPage = lastPage;
+                            chosenCol = c;
+                            chosenRow = r;
                             placed = YES;
                         }
                     }
                 }
+            }
+
+            if (!placed && nativePages > 0) {
+                // Not enough space on last page -> create a brand-new page!
+                chosenPage = lastPage + 1;
+                chosenCol = 0;
+                chosenRow = 0;
             }
 
             NSMutableDictionary *nw = [NSMutableDictionary dictionary];
@@ -590,6 +658,9 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
             [nw setObject:[NSNumber numberWithInteger:chosenPage] forKey:@"page"];
             [nw setObject:[NSNumber numberWithInteger:chosenCol] forKey:@"col"];
             [nw setObject:[NSNumber numberWithInteger:chosenRow] forKey:@"row"];
+            if (nativePages == 0) {
+                [nw setObject:[NSNumber numberWithBool:YES] forKey:@"needsAutoPlace"];
+            }
 
             [widgets addObject:nw];
             HW18SavePrefsRoot(self.prefsRoot);
