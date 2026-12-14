@@ -1013,6 +1013,7 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, strong) NSArray *lastPublishedPageCounts;
 @property (nonatomic, assign) BOOL migratedLastPageV103;
 @property (nonatomic, strong) UIView *snapPreviewView;
+@property (nonatomic, weak) HW18WidgetCardView *activeDraggingCard;
 @property (nonatomic, assign) BOOL isSavingInternally;
 @property (nonatomic, assign) NSUInteger configVersion;
 
@@ -1861,6 +1862,7 @@ static HW18Manager *HW18SharedManager(void);
     CGPoint pt = [lp locationInView:hostView];
     if (lp.state == UIGestureRecognizerStateBegan) {
         self.isDragging = YES;
+        HW18SharedManager().activeDraggingCard = self;
         self.edgeHoverDir = 0;
         self.dragPreviewPage = self.config.page;
         self.dragPreviewCol = self.config.col;
@@ -1907,6 +1909,9 @@ static HW18Manager *HW18SharedManager(void);
     } else if (lp.state == UIGestureRecognizerStateEnded || lp.state == UIGestureRecognizerStateCancelled || lp.state == UIGestureRecognizerStateFailed) {
         if (!self.isDragging) return;
         self.isDragging = NO;
+        if (HW18SharedManager().activeDraggingCard == self) {
+            HW18SharedManager().activeDraggingCard = nil;
+        }
         self.edgeHoverDir = 0;
 
         if (self.dragScrollView) {
@@ -2444,6 +2449,7 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
 
 - (void)syncWidgetsInPageView:(UIView *)pv {
     if (!pv) return;
+    if (self.activeDraggingCard != nil) return;
     if (HW18IsHomePageListView(pv)) [self registerListView:(SBIconListView *)pv];
     NSInteger page = [self pageIndexForPageView:pv];
     if (page < 0) return;
@@ -2453,10 +2459,10 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     for (UIView *sub in [pv.subviews copy]) {
         if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
             HW18WidgetCardView *card = (HW18WidgetCardView *)sub;
-            if (card.isDragging) continue;
-            if (card.config.widgetId) {
+            if (card.config.widgetId && ![existingById objectForKey:card.config.widgetId]) {
                 [existingById setObject:card forKey:card.config.widgetId];
             } else {
+                // Remove any orphaned or duplicate card immediately
                 [card removeFromSuperview];
             }
         }
