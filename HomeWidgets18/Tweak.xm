@@ -2573,11 +2573,11 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     CGFloat dx = card.center.x - (pw * 0.5f);
     CGFloat dy = card.center.y - (ph * 0.5f);
     if (fabsf((float)dx) < 12.0f && fabsf((float)dy) < 12.0f) {
-        dy = -55.0f;
+        dy = -65.0f;
     }
-    CGFloat tx = dx * 2.15f;
-    CGFloat ty = dy * 2.05f;
-    return CGAffineTransformConcat(CGAffineTransformMakeScale(1.38f, 1.38f),
+    CGFloat tx = dx * 2.35f;
+    CGFloat ty = dy * 2.25f;
+    return CGAffineTransformConcat(CGAffineTransformMakeScale(1.48f, 1.48f),
                                    CGAffineTransformMakeTranslation(tx, ty));
 }
 
@@ -2778,12 +2778,23 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 %end
 
 // ============================================================================
-// Sync Widget Fly-In / Fly-Out with iOS 6 SpringBoard Icon Scatter Animation!
+// Sync Widget Fly-In / Fly-Out with Real iOS 6.1.3 SpringBoard Scatter Lifecycle!
+// Covers Lock/Unlock (SBAwayController) + App Launch/Close (SBUIController/SBIconController)
 // ============================================================================
 %hook SBIconController
 
+- (void)scatterAnimated:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:YES animated:animated delay:0.0];
+    %orig;
+}
+
 - (void)scatterAnimated:(BOOL)animated withCompletion:(id)completion {
     [HW18SharedManager() setWidgetsScattered:YES animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)unscatterAnimated:(BOOL)animated afterDelay:(double)delay {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:delay];
     %orig;
 }
 
@@ -2806,10 +2817,40 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 
 %hook SBUIController
 
+- (void)scatterIconListAndBar:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:YES animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)activateApplicationAnimated:(id)app {
+    [HW18SharedManager() setWidgetsScattered:YES animated:YES delay:0.0];
+    %orig;
+}
+
 - (void)animateApplicationActivation:(id)app animateDefaultImage:(BOOL)img scatterIcons:(BOOL)scatter {
     if (scatter) {
         [HW18SharedManager() setWidgetsScattered:YES animated:YES delay:0.0];
     }
+    %orig;
+}
+
+- (BOOL)clickedMenuButton {
+    HW18Manager *mgr = HW18SharedManager();
+    BOOL wasScattered = mgr.widgetsScattered;
+    BOOL res = %orig;
+    if (wasScattered) {
+        [mgr setWidgetsScattered:NO animated:YES delay:0.02];
+    }
+    return res;
+}
+
+- (void)restoreIconList:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)restoreIconList:(BOOL)animated force:(BOOL)force {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
     %orig;
 }
 
@@ -2821,6 +2862,50 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 - (void)restoreIconListAnimated:(BOOL)animated animateWallpaper:(BOOL)wp keepSwitcher:(BOOL)ks {
     [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
     %orig;
+}
+
+- (void)finishedUnscattering {
+    %orig;
+    HW18Manager *mgr = HW18SharedManager();
+    if (mgr.widgetsScattered) {
+        [mgr setWidgetsScattered:NO animated:YES delay:0.0];
+    }
+}
+
+%end
+
+%hook SBAwayController
+
+- (void)lock {
+    [HW18SharedManager() setWidgetsScattered:YES animated:NO delay:0.0];
+    %orig;
+}
+
+- (void)frontLocked:(BOOL)locked animate:(BOOL)animate automatically:(BOOL)automatically {
+    if (locked) {
+        [HW18SharedManager() setWidgetsScattered:YES animated:NO delay:0.0];
+    }
+    %orig;
+}
+
+- (void)unlockWithSound:(BOOL)sound {
+    %orig;
+    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
+}
+
+- (void)unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock {
+    %orig;
+    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
+}
+
+- (void)_unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock unlockType:(int)unlockType {
+    %orig;
+    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
+}
+
+- (void)_unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock unlockSource:(int)unlockSource {
+    %orig;
+    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
 }
 
 %end
