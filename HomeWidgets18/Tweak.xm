@@ -1016,6 +1016,8 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, weak) HW18WidgetCardView *activeDraggingCard;
 @property (nonatomic, assign) BOOL widgetsScattered;
 @property (nonatomic, assign) NSUInteger scatterAnimGen;
+@property (nonatomic, assign) CFAbsoluteTime lastUnlockFlyInTime;
+@property (nonatomic, assign) CFAbsoluteTime unlockAnimatingUntil;
 @property (nonatomic, assign) BOOL isSavingInternally;
 @property (nonatomic, assign) NSUInteger configVersion;
 
@@ -1037,6 +1039,7 @@ static HW18Manager *HW18SharedManager(void);
 - (CGFloat)minimumScrollContentWidthForScrollView:(UIScrollView *)sv;
 - (NSInteger)minimumPageCountForPageControl:(UIPageControl *)pc;
 - (void)setWidgetsScattered:(BOOL)scattered animated:(BOOL)animated delay:(NSTimeInterval)delay;
+- (void)playUnlockFlyInAnimation;
 - (void)launchBundleIdentifier:(NSString *)bundleID;
 @end
 
@@ -2583,6 +2586,8 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
 
 - (void)setWidgetsScattered:(BOOL)scattered animated:(BOOL)animated delay:(NSTimeInterval)delay {
     if (self.activeDraggingCard != nil) return;
+    // Do not let redundant iOS 6 restoreIconList/finishedUnscattering cancel our timed unlock fly-in!
+    if (!scattered && CFAbsoluteTimeGetCurrent() < self.unlockAnimatingUntil) return;
     if (scattered == self.widgetsScattered && animated) return;
     self.widgetsScattered = scattered;
     self.scatterAnimGen += 1;
@@ -2648,6 +2653,60 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
                 card.transform = CGAffineTransformIdentity;
                 card.alpha = 1.0f;
             }
+        }
+    }];
+}
+
+- (void)playUnlockFlyInAnimation {
+    if (self.activeDraggingCard != nil) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - self.lastUnlockFlyInTime < 0.65) return;
+    self.lastUnlockFlyInTime = now;
+    self.unlockAnimatingUntil = now + 0.68;
+
+    NSArray *pages = [self orderedAllPageViews];
+    NSMutableArray *cards = [NSMutableArray array];
+    for (UIView *pv in pages) {
+        for (UIView *sub in pv.subviews) {
+            if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
+                HW18WidgetCardView *card = (HW18WidgetCardView *)sub;
+                if (!card.isDragging) [cards addObject:card];
+            }
+        }
+    }
+    if (cards.count == 0) {
+        self.widgetsScattered = NO;
+        return;
+    }
+
+    // Force widgets to scattered outer start pose right as Lock Screen lifts, then swoop in visibly!
+    self.scatterAnimGen += 1;
+    NSUInteger myGen = self.scatterAnimGen;
+    self.widgetsScattered = NO;
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    for (HW18WidgetCardView *card in cards) {
+        [card.layer removeAllAnimations];
+        card.layer.shouldRasterize = YES;
+        card.layer.rasterizationScale = scale;
+        card.transform = [self scatterTransformForCard:card inPageView:card.superview];
+        card.alpha = 0.0f;
+    }
+
+    [UIView animateWithDuration:0.46
+                          delay:0.12
+                        options:(UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
+        for (HW18WidgetCardView *card in cards) {
+            card.transform = CGAffineTransformIdentity;
+            card.alpha = 1.0f;
+        }
+    } completion:^(BOOL finished) {
+        if (self.scatterAnimGen != myGen) return;
+        for (HW18WidgetCardView *card in cards) {
+            card.layer.shouldRasterize = NO;
+            card.transform = CGAffineTransformIdentity;
+            card.alpha = 1.0f;
         }
     }];
 }
@@ -2877,35 +2936,54 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 %hook SBAwayController
 
 - (void)lock {
+    HW18SharedManager().unlockAnimatingUntil = 0.0;
     [HW18SharedManager() setWidgetsScattered:YES animated:NO delay:0.0];
     %orig;
 }
 
 - (void)frontLocked:(BOOL)locked animate:(BOOL)animate automatically:(BOOL)automatically {
     if (locked) {
+        HW18SharedManager().unlockAnimatingUntil = 0.0;
         [HW18SharedManager() setWidgetsScattered:YES animated:NO delay:0.0];
     }
     %orig;
 }
 
 - (void)unlockWithSound:(BOOL)sound {
+    [HW18SharedManager() playUnlockFlyInAnimation];
     %orig;
-    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
 }
 
 - (void)unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock {
+    [HW18SharedManager() playUnlockFlyInAnimation];
     %orig;
-    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
+}
+
+- (void)unlockWithSound:(BOOL)sound alertDisplay:(id)alert {
+    [HW18SharedManager() playUnlockFlyInAnimation];
+    %orig;
+}
+
+- (void)_unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock {
+    [HW18SharedManager() playUnlockFlyInAnimation];
+    %orig;
 }
 
 - (void)_unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock unlockType:(int)unlockType {
+    [HW18SharedManager() playUnlockFlyInAnimation];
     %orig;
-    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
 }
 
 - (void)_unlockWithSound:(BOOL)sound isAutoUnlock:(BOOL)autoUnlock unlockSource:(int)unlockSource {
+    [HW18SharedManager() playUnlockFlyInAnimation];
     %orig;
-    [HW18SharedManager() setWidgetsScattered:NO animated:YES delay:0.03];
+}
+
+- (void)_finishedUnlockAttemptWithStatus:(BOOL)status {
+    if (status) {
+        [HW18SharedManager() playUnlockFlyInAnimation];
+    }
+    %orig;
 }
 
 %end
