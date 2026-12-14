@@ -1014,6 +1014,8 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, assign) BOOL migratedLastPageV103;
 @property (nonatomic, strong) UIView *snapPreviewView;
 @property (nonatomic, weak) HW18WidgetCardView *activeDraggingCard;
+@property (nonatomic, assign) BOOL widgetsScattered;
+@property (nonatomic, assign) NSUInteger scatterAnimGen;
 @property (nonatomic, assign) BOOL isSavingInternally;
 @property (nonatomic, assign) NSUInteger configVersion;
 
@@ -1034,6 +1036,7 @@ static HW18Manager *HW18SharedManager(void);
 - (void)reflowIconSubviewsInListView:(SBIconListView *)lv;
 - (CGFloat)minimumScrollContentWidthForScrollView:(UIScrollView *)sv;
 - (NSInteger)minimumPageCountForPageControl:(UIPageControl *)pc;
+- (void)setWidgetsScattered:(BOOL)scattered animated:(BOOL)animated delay:(NSTimeInterval)delay;
 - (void)launchBundleIdentifier:(NSString *)bundleID;
 @end
 
@@ -2479,8 +2482,14 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
             card.appliedVersion = self.configVersion;
             card.frame = targetF;
             [pv addSubview:card];
+            if (self.widgetsScattered) {
+                card.transform = [self scatterTransformForCard:card inPageView:pv];
+                card.alpha = 0.0f;
+            }
         } else {
-            if (!CGRectEqualToRect(card.frame, targetF)) card.frame = targetF;
+            if (CGAffineTransformIsIdentity(card.transform) && !CGRectEqualToRect(card.frame, targetF)) {
+                card.frame = targetF;
+            }
             if (card.appliedVersion != self.configVersion) {
                 card.appliedVersion = self.configVersion;
                 [card applyConfig:cfg showLabel:self.showLabels];
@@ -2556,6 +2565,91 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
             }
         }
     }
+}
+
+- (CGAffineTransform)scatterTransformForCard:(HW18WidgetCardView *)card inPageView:(UIView *)pv {
+    CGFloat pw = (pv && pv.bounds.size.width >= 200.0f) ? pv.bounds.size.width : 320.0f;
+    CGFloat ph = (pv && pv.bounds.size.height >= 200.0f) ? pv.bounds.size.height : 372.0f;
+    CGFloat dx = card.center.x - (pw * 0.5f);
+    CGFloat dy = card.center.y - (ph * 0.5f);
+    if (fabsf((float)dx) < 12.0f && fabsf((float)dy) < 12.0f) {
+        dy = -55.0f;
+    }
+    CGFloat tx = dx * 2.15f;
+    CGFloat ty = dy * 2.05f;
+    return CGAffineTransformConcat(CGAffineTransformMakeScale(1.38f, 1.38f),
+                                   CGAffineTransformMakeTranslation(tx, ty));
+}
+
+- (void)setWidgetsScattered:(BOOL)scattered animated:(BOOL)animated delay:(NSTimeInterval)delay {
+    if (self.activeDraggingCard != nil) return;
+    if (scattered == self.widgetsScattered && animated) return;
+    self.widgetsScattered = scattered;
+    self.scatterAnimGen += 1;
+    NSUInteger myGen = self.scatterAnimGen;
+
+    NSArray *pages = [self orderedAllPageViews];
+    NSMutableArray *cards = [NSMutableArray array];
+    for (UIView *pv in pages) {
+        for (UIView *sub in pv.subviews) {
+            if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
+                HW18WidgetCardView *card = (HW18WidgetCardView *)sub;
+                if (!card.isDragging) [cards addObject:card];
+            }
+        }
+    }
+    if (cards.count == 0) return;
+
+    if (!animated) {
+        for (HW18WidgetCardView *card in cards) {
+            [card.layer removeAllAnimations];
+            card.layer.shouldRasterize = NO;
+            if (scattered) {
+                card.transform = [self scatterTransformForCard:card inPageView:card.superview];
+                card.alpha = 0.0f;
+            } else {
+                card.transform = CGAffineTransformIdentity;
+                card.alpha = 1.0f;
+            }
+        }
+        return;
+    }
+
+    CGFloat scale = [UIScreen mainScreen].scale;
+    for (HW18WidgetCardView *card in cards) {
+        card.layer.shouldRasterize = YES;
+        card.layer.rasterizationScale = scale;
+        // If unscattering while currently at identity, jump to scattered start pose first so it visibly flies in!
+        if (!scattered && CGAffineTransformIsIdentity(card.transform) && card.alpha > 0.9f) {
+            card.transform = [self scatterTransformForCard:card inPageView:card.superview];
+            card.alpha = 0.0f;
+        }
+    }
+
+    NSTimeInterval dur = scattered ? 0.34 : 0.44;
+    NSTimeInterval dly = MAX(0.0, MIN(0.40, delay));
+    UIViewAnimationOptions opts = (scattered ? UIViewAnimationOptionCurveEaseIn : UIViewAnimationOptionCurveEaseOut) | UIViewAnimationOptionBeginFromCurrentState;
+
+    [UIView animateWithDuration:dur delay:dly options:opts animations:^{
+        for (HW18WidgetCardView *card in cards) {
+            if (scattered) {
+                card.transform = [self scatterTransformForCard:card inPageView:card.superview];
+                card.alpha = 0.0f;
+            } else {
+                card.transform = CGAffineTransformIdentity;
+                card.alpha = 1.0f;
+            }
+        }
+    } completion:^(BOOL finished) {
+        if (self.scatterAnimGen != myGen) return;
+        for (HW18WidgetCardView *card in cards) {
+            card.layer.shouldRasterize = NO;
+            if (!self.widgetsScattered) {
+                card.transform = CGAffineTransformIdentity;
+                card.alpha = 1.0f;
+            }
+        }
+    }];
 }
 
 - (void)launchBundleIdentifier:(NSString *)bundleID {
@@ -2684,6 +2778,54 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 %end
 
 // ============================================================================
+// Sync Widget Fly-In / Fly-Out with iOS 6 SpringBoard Icon Scatter Animation!
+// ============================================================================
+%hook SBIconController
+
+- (void)scatterAnimated:(BOOL)animated withCompletion:(id)completion {
+    [HW18SharedManager() setWidgetsScattered:YES animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)unscatterAnimated:(BOOL)animated afterDelay:(double)delay withCompletion:(id)completion {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:delay];
+    %orig;
+}
+
+- (void)scatter:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:YES animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)unscatter:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
+    %orig;
+}
+
+%end
+
+%hook SBUIController
+
+- (void)animateApplicationActivation:(id)app animateDefaultImage:(BOOL)img scatterIcons:(BOOL)scatter {
+    if (scatter) {
+        [HW18SharedManager() setWidgetsScattered:YES animated:YES delay:0.0];
+    }
+    %orig;
+}
+
+- (void)restoreIconListAnimated:(BOOL)animated {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
+    %orig;
+}
+
+- (void)restoreIconListAnimated:(BOOL)animated animateWallpaper:(BOOL)wp keepSwitcher:(BOOL)ks {
+    [HW18SharedManager() setWidgetsScattered:NO animated:animated delay:0.0];
+    %orig;
+}
+
+%end
+
+// ============================================================================
 // Constructor: Register Darwin + System Observers
 // ============================================================================
 %ctor {
@@ -2715,7 +2857,6 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
         UIApplicationSignificantTimeChangeNotification,
         @"SBMediaNowPlayingChangedNotification",
         @"SBMediaNowPlayingPlaybackStateChangedNotification",
-        @"SBAwayControllerScreenUnlockedNotification",
         nil];
     for (NSString *nName in refreshNotes) {
         [nc addObserverForName:nName
@@ -2725,4 +2866,16 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
             [HW18SharedManager() refreshAllContent];
         }];
     }
+    [nc addObserverForName:@"SBAwayControllerScreenUnlockedNotification"
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        HW18Manager *mgr = HW18SharedManager();
+        [mgr refreshAllContent];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (mgr.widgetsScattered) {
+                [mgr setWidgetsScattered:NO animated:YES delay:0.0];
+            }
+        });
+    }];
 }
