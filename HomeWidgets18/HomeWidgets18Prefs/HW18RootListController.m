@@ -369,21 +369,26 @@ static UIImage *HW18ResizeImageMaxSide(UIImage *src, CGFloat maxSide) {
 
 @implementation HW18RootListController
 
+- (void)ensureTableView {
+    if (!self.tableView && self.view) {
+        self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleGrouped];
+        self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.tableView.dataSource = self;
+        self.tableView.delegate = self;
+        [self.view addSubview:self.tableView];
+    }
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"HomeWidgets18";
-
-    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleGrouped];
-    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    self.tableView.dataSource = self;
-    self.tableView.delegate = self;
-    [self.view addSubview:self.tableView];
-
+    [self ensureTableView];
     [self reloadPrefs];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self ensureTableView];
     [self reloadPrefs];
 }
 
