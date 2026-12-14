@@ -36,7 +36,8 @@ static const NSInteger kHW18SnapViewTag   = 281899;
 - (void)setIconsNeedLayout;
 @end
 
-@interface SBRootIconListView : SBIconListView
+@interface SBIconView : UIView
+- (id)icon;
 @end
 
 @interface SBIconController : NSObject
@@ -50,6 +51,25 @@ static const NSInteger kHW18SnapViewTag   = 281899;
 - (void)scrollToIconListAtIndex:(int)index animate:(BOOL)animate;
 - (BOOL)isEditing;
 @end
+
+static BOOL HW18IsHomePageListView(UIView *v) {
+    if (!v) return NO;
+    NSString *cls = NSStringFromClass([v class]);
+    // On iOS 6, Home Screen pages are strictly SBIconListView (NOT SBDockIconListView / SBFolderIconListView)
+    if ([cls isEqualToString:@"SBIconListView"] || [cls isEqualToString:@"SBRootIconListView"]) {
+        if (v.superview) {
+            NSString *supCls = NSStringFromClass([v.superview class]);
+            if ([supCls rangeOfString:@"Dock"].location != NSNotFound ||
+                [supCls rangeOfString:@"Newsstand"].location != NSNotFound ||
+                ([supCls rangeOfString:@"Folder"].location != NSNotFound &&
+                 [supCls rangeOfString:@"Root"].location == NSNotFound)) {
+                return NO;
+            }
+        }
+        return YES;
+    }
+    return NO;
+}
 
 @interface SBApplicationController : NSObject
 + (id)sharedInstance;
@@ -982,10 +1002,12 @@ static HW18Manager *HW18SharedManager(void);
 - (BOOL)canPlaceWidget:(HW18WidgetConfig *)cfg onPage:(NSInteger)page col:(NSInteger)col row:(NSInteger)row;
 - (void)refreshAllPagesRelayout:(BOOL)relayoutIcons;
 - (void)refreshAllContent;
-- (void)registerListView:(SBRootIconListView *)lv;
-- (NSInteger)pageIndexForListView:(SBRootIconListView *)lv;
-- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBRootIconListView *)lv includeLabel:(BOOL)includeLabel;
-- (void)syncWidgetsInListView:(SBRootIconListView *)lv;
+- (void)registerListView:(SBIconListView *)lv;
+- (NSArray *)orderedHomeListViews;
+- (NSInteger)pageIndexForListView:(SBIconListView *)lv;
+- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBIconListView *)lv includeLabel:(BOOL)includeLabel;
+- (void)syncWidgetsInListView:(SBIconListView *)lv;
+- (void)reflowIconSubviewsInListView:(SBIconListView *)lv;
 - (void)launchBundleIdentifier:(NSString *)bundleID;
 @end
 
@@ -1667,9 +1689,42 @@ static HW18Manager *HW18SharedManager(void);
 #pragma mark - Long-Press Drag-to-Move (Snap to 4x4 Grid + Cross-Page Edge Scroll)
 
 - (void)updateDragPreviewForTouchInHost:(CGPoint)ptInHost hostView:(UIView *)hostView {
+    HW18Manager *mgr = HW18SharedManager();
+    NSArray *pages = [mgr orderedHomeListViews];
+    if (pages.count == 0) return;
+
     Class icCls = NSClassFromString(@"SBIconController");
     SBIconController *ic = (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) ? [icCls sharedInstance] : nil;
-    if (!ic) return;
+
+    // Determine currently visible page by matching scrollView contentOffset or currentRootIconList
+    NSInteger curPage = 0;
+    SBIconListView *curLV = nil;
+    if (ic && [ic respondsToSelector:@selector(currentRootIconList)]) {
+        id cur = [ic currentRootIconList];
+        NSUInteger idx = cur ? [pages indexOfObjectIdenticalTo:cur] : NSNotFound;
+        if (idx != NSNotFound) {
+            curPage = (NSInteger)idx;
+            curLV = (SBIconListView *)cur;
+        }
+    }
+    if (!curLV) {
+        SBIconListView *firstLV = [pages objectAtIndex:0];
+        if ([firstLV.superview isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)firstLV.superview;
+            CGFloat bestD = 1e9f;
+            for (NSUInteger i = 0; i < pages.count; i++) {
+                SBIconListView *cand = [pages objectAtIndex:i];
+                CGFloat d = fabsf((float)(cand.frame.origin.x - sv.contentOffset.x));
+                if (d < bestD) {
+                    bestD = d;
+                    curPage = (NSInteger)i;
+                    curLV = cand;
+                }
+            }
+        } else {
+            curLV = firstLV;
+        }
+    }
 
     // Cross-page edge hover detection (left/right 24pt edge for 0.65s)
     CGFloat screenW = hostView.bounds.size.width;
@@ -1683,27 +1738,30 @@ static HW18Manager *HW18SharedManager(void);
             self.edgeHoverDir = dir;
             self.edgeHoverStart = now;
         } else if (now - self.edgeHoverStart >= 0.65) {
-            self.edgeHoverStart = now + 0.35; // cool-down between page flips
-            int curPage = [ic respondsToSelector:@selector(currentIconListIndex)] ? [ic currentIconListIndex] : 0;
-            NSArray *lists = [ic respondsToSelector:@selector(rootIconLists)] ? [ic rootIconLists] : nil;
-            int maxPage = lists ? ((int)lists.count - 1) : 3;
-            int targetPage = MAX(0, MIN(maxPage, curPage + (int)dir));
-            if (targetPage != curPage && [ic respondsToSelector:@selector(scrollToIconListAtIndex:animate:)]) {
-                [ic scrollToIconListAtIndex:targetPage animate:YES];
+            self.edgeHoverStart = now + 0.35;
+            NSInteger targetPage = MAX(0, MIN((NSInteger)pages.count - 1, curPage + dir));
+            if (targetPage != curPage) {
+                SBIconListView *targetLV = [pages objectAtIndex:(NSUInteger)targetPage];
+                if (ic && [ic respondsToSelector:@selector(scrollToIconListAtIndex:animate:)]) {
+                    [ic scrollToIconListAtIndex:(int)targetPage animate:YES];
+                } else if ([targetLV.superview isKindOfClass:[UIScrollView class]]) {
+                    UIScrollView *sv = (UIScrollView *)targetLV.superview;
+                    [sv setContentOffset:CGPointMake(targetLV.frame.origin.x, sv.contentOffset.y) animated:YES];
+                }
+                curPage = targetPage;
+                curLV = targetLV;
             }
         }
     } else {
         self.edgeHoverDir = 0;
     }
 
-    int curPage = [ic respondsToSelector:@selector(currentIconListIndex)] ? [ic currentIconListIndex] : (int)self.config.page;
-    SBRootIconListView *curLV = [ic respondsToSelector:@selector(currentRootIconList)] ? [ic currentRootIconList] : nil;
     if (!curLV || ![curLV isKindOfClass:[UIView class]]) return;
 
     CGPoint centerInLV = [curLV convertPoint:self.center fromView:hostView];
-    CGPoint o00 = [curLV originForIconAtX:0 Y:0];
-    CGPoint o10 = [curLV originForIconAtX:1 Y:0];
-    CGPoint o01 = [curLV originForIconAtX:0 Y:1];
+    CGPoint o00 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:0 Y:0] : CGPointMake(16.0f, 14.0f);
+    CGPoint o10 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:1 Y:0] : CGPointMake(92.0f, 14.0f);
+    CGPoint o01 = [curLV respondsToSelector:@selector(originForIconAtX:Y:)] ? [curLV originForIconAtX:0 Y:1] : CGPointMake(16.0f, 102.0f);
     CGFloat dx = MAX(60.0f, o10.x - o00.x);
     CGFloat dy = MAX(70.0f, o01.y - o00.y);
 
@@ -1945,45 +2003,83 @@ static HW18Manager *HW18SharedManager(void);
     return YES;
 }
 
-- (void)registerListView:(SBRootIconListView *)lv {
-    if (lv && ![self.trackedListViews containsObject:lv]) {
+- (void)registerListView:(SBIconListView *)lv {
+    if (HW18IsHomePageListView(lv) && ![self.trackedListViews containsObject:lv]) {
         [self.trackedListViews addObject:lv];
     }
 }
 
-- (NSInteger)pageIndexForListView:(SBRootIconListView *)lv {
-    if (!lv) return -1;
-    Class icCls = NSClassFromString(@"SBIconController");
-    if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
-        SBIconController *ic = [icCls sharedInstance];
-        if (ic && [ic respondsToSelector:@selector(rootIconLists)]) {
-            NSArray *lists = [ic rootIconLists];
-            if ([lists isKindOfClass:[NSArray class]]) {
-                NSUInteger idx = [lists indexOfObjectIdenticalTo:lv];
-                if (idx != NSNotFound) return (NSInteger)idx;
-            }
-        }
-        if (ic && [ic respondsToSelector:@selector(rootIconListAtIndex:)]) {
-            for (int i = 0; i < 12; i++) {
-                id candidate = nil;
-                @try {
-                    candidate = [ic rootIconListAtIndex:i];
-                } @catch (NSException *e) {
-                    break;
+static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr, int depth) {
+    if (!root || depth > 8) return;
+    if (HW18IsHomePageListView(root)) {
+        if (![outArr containsObject:root]) [outArr addObject:root];
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        HW18CollectHomeListViewsInTree(sub, outArr, depth + 1);
+    }
+}
+
+- (NSArray *)orderedHomeListViews {
+    NSMutableArray *found = [NSMutableArray array];
+
+    // 1. Collect from tracked list views and their superview (SBIconScrollView holds ALL pages!)
+    for (SBIconListView *lv in self.trackedListViews.allObjects) {
+        if (!HW18IsHomePageListView(lv)) continue;
+        if (![found containsObject:lv]) [found addObject:lv];
+        if (lv.superview) {
+            for (UIView *sib in lv.superview.subviews) {
+                if (HW18IsHomePageListView(sib) && ![found containsObject:sib]) {
+                    [found addObject:sib];
                 }
-                if (!candidate) break;
-                if (candidate == lv) return (NSInteger)i;
             }
         }
     }
-    CGFloat w = lv.bounds.size.width;
-    if (w >= 280.0f) {
-        return (NSInteger)lroundf((float)(lv.frame.origin.x / w));
+
+    // 2. Fallback: discover directly from SBIconController (works immediately on boot before layout!)
+    if (found.count == 0) {
+        Class icCls = NSClassFromString(@"SBIconController");
+        if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
+            SBIconController *ic = [icCls sharedInstance];
+            if (ic && [ic respondsToSelector:@selector(currentRootIconList)]) {
+                UIView *cur = [ic currentRootIconList];
+                if (cur && cur.superview) {
+                    for (UIView *sib in cur.superview.subviews) {
+                        if (HW18IsHomePageListView(sib) && ![found containsObject:sib]) {
+                            [found addObject:sib];
+                        }
+                    }
+                }
+            }
+            if (found.count == 0 && ic && [ic respondsToSelector:@selector(contentView)]) {
+                HW18CollectHomeListViewsInTree([ic contentView], found, 0);
+            }
+        }
     }
+
+    // Sort strictly by frame.origin.x ascending -> index 0 = Page 1, index 1 = Page 2 (ignores Spotlight at x=0!)
+    [found sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
+        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    for (SBIconListView *lv in found) {
+        [self registerListView:lv];
+    }
+    return found;
+}
+
+- (NSInteger)pageIndexForListView:(SBIconListView *)lv {
+    if (!HW18IsHomePageListView(lv)) return -1;
+    [self registerListView:lv];
+    NSArray *ordered = [self orderedHomeListViews];
+    NSUInteger idx = [ordered indexOfObjectIdenticalTo:lv];
+    if (idx != NSNotFound) return (NSInteger)idx;
     return -1;
 }
 
-- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBRootIconListView *)lv includeLabel:(BOOL)includeLabel {
+- (CGRect)frameForWidget:(HW18WidgetConfig *)cfg inListView:(SBIconListView *)lv includeLabel:(BOOL)includeLabel {
     NSInteger sc = [cfg spanCols];
     NSInteger sr = [cfg spanRows];
     NSInteger c0 = MAX(0, MIN(4 - sc, cfg.col));
@@ -2006,8 +2102,56 @@ static HW18Manager *HW18SharedManager(void);
     return CGRectMake(x, y, w, totalH);
 }
 
-- (void)syncWidgetsInListView:(SBRootIconListView *)lv {
-    if (!lv) return;
+- (void)reflowIconSubviewsInListView:(SBIconListView *)lv {
+    if (!HW18IsHomePageListView(lv)) return;
+    NSInteger page = [self pageIndexForListView:lv];
+    if (page < 0) return;
+
+    BOOL occ[4][4];
+    [self computeOccupiedGrid:occ forPage:page excludingWidgetId:nil];
+    BOOL anyOccupied = NO;
+    int freeX[16];
+    int freeY[16];
+    int freeCount = 0;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            if (occ[r][c]) {
+                anyOccupied = YES;
+            } else {
+                freeX[freeCount] = c;
+                freeY[freeCount] = r;
+                freeCount++;
+            }
+        }
+    }
+    if (!anyOccupied) return;
+
+    SBIconListModel *m = [lv respondsToSelector:@selector(model)] ? [lv model] : nil;
+    NSArray *modelIcons = (m && [m respondsToSelector:@selector(icons)]) ? [m icons] : nil;
+    Class iconViewCls = NSClassFromString(@"SBIconView");
+    if (!iconViewCls) return;
+
+    for (UIView *sub in lv.subviews) {
+        if (![sub isKindOfClass:iconViewCls]) continue;
+        SBIconView *iv = (SBIconView *)sub;
+        id icon = [iv respondsToSelector:@selector(icon)] ? [iv icon] : nil;
+        if (!icon || !modelIcons) continue;
+        NSUInteger idx = [modelIcons indexOfObjectIdenticalTo:icon];
+        if (idx == NSNotFound || (int)idx >= freeCount) continue;
+
+        CGPoint origin = [lv respondsToSelector:@selector(originForIconAtX:Y:)]
+            ? [lv originForIconAtX:(unsigned int)freeX[idx] Y:(unsigned int)freeY[idx]]
+            : CGPointMake(16.0f + freeX[idx] * 76.0f, 14.0f + freeY[idx] * 88.0f);
+        CGRect f = iv.frame;
+        if (fabsf((float)(f.origin.x - origin.x)) > 0.5f || fabsf((float)(f.origin.y - origin.y)) > 0.5f) {
+            f.origin = origin;
+            iv.frame = f;
+        }
+    }
+}
+
+- (void)syncWidgetsInListView:(SBIconListView *)lv {
+    if (!HW18IsHomePageListView(lv)) return;
     [self registerListView:lv];
     NSInteger page = [self pageIndexForListView:lv];
     if (page < 0) return;
@@ -2052,6 +2196,7 @@ static HW18Manager *HW18SharedManager(void);
             [stale removeFromSuperview];
         }
     }
+    [self reflowIconSubviewsInListView:lv];
 }
 
 - (void)refreshAllPagesRelayout:(BOOL)relayoutIcons {
@@ -2061,30 +2206,13 @@ static HW18Manager *HW18SharedManager(void);
         self.lastWeatherFetch = now;
     }
 
-    // Collect every known SBRootIconListView (both tracked and via SBIconController)
-    NSMutableArray *allLists = [NSMutableArray array];
-    Class icCls = NSClassFromString(@"SBIconController");
-    if (icCls && [icCls respondsToSelector:@selector(sharedInstance)]) {
-        SBIconController *ic = [icCls sharedInstance];
-        if (ic && [ic respondsToSelector:@selector(rootIconLists)]) {
-            NSArray *lists = [ic rootIconLists];
-            if ([lists isKindOfClass:[NSArray class]]) {
-                for (id lv in lists) {
-                    if ([lv isKindOfClass:[UIView class]] && ![allLists containsObject:lv]) [allLists addObject:lv];
-                }
-            }
-        }
-    }
-    for (SBRootIconListView *lv in self.trackedListViews.allObjects) {
-        if (lv && ![allLists containsObject:lv]) [allLists addObject:lv];
-    }
-
-    for (SBRootIconListView *lv in allLists) {
-        [self syncWidgetsInListView:lv];
+    NSArray *allLists = [self orderedHomeListViews];
+    for (SBIconListView *lv in allLists) {
         if (relayoutIcons) {
             if ([lv respondsToSelector:@selector(setIconsNeedLayout)]) [lv setIconsNeedLayout];
             if ([lv respondsToSelector:@selector(layoutIconsNow)]) [lv layoutIconsNow];
         }
+        [self syncWidgetsInListView:lv];
     }
 }
 
@@ -2094,7 +2222,7 @@ static HW18Manager *HW18SharedManager(void);
         self.cachedWeather = HW18LoadWeatherData();
         self.lastWeatherFetch = now;
     }
-    for (SBRootIconListView *lv in self.trackedListViews.allObjects) {
+    for (SBIconListView *lv in [self orderedHomeListViews]) {
         for (UIView *sub in lv.subviews) {
             if ([sub isKindOfClass:[HW18WidgetCardView class]]) {
                 [(HW18WidgetCardView *)sub refreshContentWithWeather:self.cachedWeather];
@@ -2136,35 +2264,38 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 }
 
 // ============================================================================
-// SpringBoard Hooks: SBRootIconListView (Icon Grid Reflow + Widget Host)
+// SpringBoard Hooks: SBIconListView (Real iOS 6 Home Screen Page Class!)
+// Strictly filtered via HW18IsHomePageListView so Dock & Folders are untouched.
 // ============================================================================
-%hook SBRootIconListView
+%hook SBIconListView
 
 - (CGPoint)originForIconAtIndex:(int)index {
-    HW18Manager *mgr = HW18SharedManager();
-    if (mgr.masterEnabled && index >= 0) {
-        NSInteger page = [mgr pageIndexForListView:self];
-        if (page >= 0) {
-            BOOL occ[4][4];
-            [mgr computeOccupiedGrid:occ forPage:page excludingWidgetId:nil];
-            BOOL anyOccupied = NO;
-            int freeCount = 0;
-            int targetX = -1, targetY = -1;
-            for (int r = 0; r < 4; r++) {
-                for (int c = 0; c < 4; c++) {
-                    if (occ[r][c]) {
-                        anyOccupied = YES;
-                    } else {
-                        if (freeCount == index) {
-                            targetX = c;
-                            targetY = r;
+    if (HW18IsHomePageListView(self)) {
+        HW18Manager *mgr = HW18SharedManager();
+        if (mgr.masterEnabled && index >= 0) {
+            NSInteger page = [mgr pageIndexForListView:self];
+            if (page >= 0) {
+                BOOL occ[4][4];
+                [mgr computeOccupiedGrid:occ forPage:page excludingWidgetId:nil];
+                BOOL anyOccupied = NO;
+                int freeCount = 0;
+                int targetX = -1, targetY = -1;
+                for (int r = 0; r < 4; r++) {
+                    for (int c = 0; c < 4; c++) {
+                        if (occ[r][c]) {
+                            anyOccupied = YES;
+                        } else {
+                            if (freeCount == index) {
+                                targetX = c;
+                                targetY = r;
+                            }
+                            freeCount++;
                         }
-                        freeCount++;
                     }
                 }
-            }
-            if (anyOccupied && targetX >= 0 && targetY >= 0) {
-                return [self originForIconAtX:(unsigned int)targetX Y:(unsigned int)targetY];
+                if (anyOccupied && targetX >= 0 && targetY >= 0) {
+                    return [self originForIconAtX:(unsigned int)targetX Y:(unsigned int)targetY];
+                }
             }
         }
     }
@@ -2172,13 +2303,15 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 }
 
 - (CGPoint)originForIcon:(id)icon {
-    HW18Manager *mgr = HW18SharedManager();
-    if (mgr.masterEnabled && icon) {
-        SBIconListModel *m = [self respondsToSelector:@selector(model)] ? [self model] : nil;
-        if (m && [m respondsToSelector:@selector(indexForIcon:)]) {
-            unsigned int idx = [m indexForIcon:icon];
-            if (idx < 32) {
-                return [self originForIconAtIndex:(int)idx];
+    if (HW18IsHomePageListView(self)) {
+        HW18Manager *mgr = HW18SharedManager();
+        if (mgr.masterEnabled && icon) {
+            SBIconListModel *m = [self respondsToSelector:@selector(model)] ? [self model] : nil;
+            if (m && [m respondsToSelector:@selector(indexForIcon:)]) {
+                unsigned int idx = [m indexForIcon:icon];
+                if (idx < 32) {
+                    return [self originForIconAtIndex:(int)idx];
+                }
             }
         }
     }
@@ -2187,12 +2320,16 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 
 - (void)layoutIconsNow {
     %orig;
-    [HW18SharedManager() syncWidgetsInListView:self];
+    if (HW18IsHomePageListView(self)) {
+        [HW18SharedManager() syncWidgetsInListView:self];
+    }
 }
 
 - (void)layoutSubviews {
     %orig;
-    [HW18SharedManager() syncWidgetsInListView:self];
+    if (HW18IsHomePageListView(self)) {
+        [HW18SharedManager() syncWidgetsInListView:self];
+    }
 }
 
 %end

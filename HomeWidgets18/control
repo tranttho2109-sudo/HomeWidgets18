@@ -1,6 +1,6 @@
 Package: com.solidglass.homewidgets18
 Name: HomeWidgets18
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm
 Description: Modern iOS 18 Home Screen widgets (Weather 4x2 hourly, Photo, Calendar, Battery, Music) with drag-to-move and Settings manager for iOS 6.
 Maintainer: SolidGlass26
