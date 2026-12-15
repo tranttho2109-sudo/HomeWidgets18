@@ -2620,8 +2620,19 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
                 card.alpha = 0.0f;
             }
         } else {
-            if (CGAffineTransformIsIdentity(card.transform) && !CGRectEqualToRect(card.frame, targetF)) {
-                card.frame = targetF;
+            // Update bounds & center directly so resizing (2x2 <-> 4x2) works even while scattered behind Settings.app!
+            CGRect targetBounds = CGRectMake(0.0f, 0.0f, targetF.size.width, targetF.size.height);
+            CGPoint targetCenter = CGPointMake(CGRectGetMidX(targetF), CGRectGetMidY(targetF));
+            BOOL geomChanged = (!CGRectEqualToRect(card.bounds, targetBounds) ||
+                                fabsf((float)(card.center.x - targetCenter.x)) > 0.5f ||
+                                fabsf((float)(card.center.y - targetCenter.y)) > 0.5f);
+            if (geomChanged) {
+                card.bounds = targetBounds;
+                card.center = targetCenter;
+                [card setNeedsLayout];
+                if (self.widgetsScattered) {
+                    card.transform = [self scatterTransformForCard:card inPageView:pv];
+                }
             }
             if (card.appliedVersion != self.configVersion) {
                 card.appliedVersion = self.configVersion;
@@ -2983,7 +2994,7 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     HW18Manager *mgr = HW18SharedManager();
     if (mgr.widgetsScattered) {
-        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:NO];
     }
     return %orig;
 }
@@ -3153,23 +3164,24 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 %end
 
 // Catch app termination / quick kill from Switcher6 or crashes returning directly to Home Screen!
+// Restore silently (animated:NO) behind Switcher6 so widgets & icons appear together without solo widget fly-in.
 %hook SpringBoard
 
 - (void)frontDisplayDidChange {
     %orig;
     HW18Manager *mgr = HW18SharedManager();
-    [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    [mgr restoreWidgetsIfOnHomeScreenAnimated:NO];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:NO];
     });
 }
 
 - (void)frontDisplayDidChange:(id)display {
     %orig;
     HW18Manager *mgr = HW18SharedManager();
-    [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    [mgr restoreWidgetsIfOnHomeScreenAnimated:NO];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:NO];
     });
 }
 
@@ -3180,14 +3192,14 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
 - (void)exitedCommon {
     %orig;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:YES];
+        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:NO];
     });
 }
 
 - (void)exitedAbnormally {
     %orig;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:YES];
+        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:NO];
     });
 }
 
