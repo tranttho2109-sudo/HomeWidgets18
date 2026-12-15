@@ -667,12 +667,13 @@ static UIImage *HW18WeatherIcon(int code, BOOL isSunset, BOOL isSunrise, UIColor
     return img;
 }
 
-static UIImage *HW18BatteryRingImage(int pct, BOOL charging, CGFloat side, UIColor *ringCol, UIColor *trackCol, UIColor *glyphCol) {
+static UIImage *HW18BatteryRingImage(int pct, BOOL charging, int kind, CGFloat side, UIColor *ringCol, UIColor *trackCol, UIColor *glyphCol, UIColor *cutoutCol) {
+    // kind: -1 = empty placeholder ring, 0 = iPhone, 1 = AirPods / Bluetooth audio
     CGSize sz = CGSizeMake(side, side);
     UIGraphicsBeginImageContextWithOptions(sz, NO, 0.0f);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
-    CGFloat lineW = MAX(5.0f, side * 0.11f);
-    CGFloat radius = (side - lineW) * 0.5f - 1.0f;
+    CGFloat lineW = MAX(4.4f, side * 0.098f);
+    CGFloat radius = (side - lineW) * 0.5f - 1.5f;
     CGPoint center = CGPointMake(side * 0.5f, side * 0.5f);
 
     CGContextSetLineWidth(ctx, lineW);
@@ -681,41 +682,139 @@ static UIImage *HW18BatteryRingImage(int pct, BOOL charging, CGFloat side, UICol
     CGContextAddArc(ctx, center.x, center.y, radius, 0.0f, (CGFloat)(M_PI * 2.0), 0);
     CGContextStrokePath(ctx);
 
-    float frac = MAX(0.03f, MIN(1.0f, (float)pct / 100.0f));
-    CGFloat startA = (CGFloat)(-M_PI_2);
-    CGFloat endA   = startA + (CGFloat)(M_PI * 2.0 * frac);
-    [ringCol setStroke];
-    CGContextAddArc(ctx, center.x, center.y, radius, startA, endA, 0);
-    CGContextStrokePath(ctx);
+    if (kind >= 0) {
+        float frac = MAX(0.03f, MIN(1.0f, (float)pct / 100.0f));
+        CGFloat startA = (CGFloat)(-M_PI_2);
+        CGFloat endA   = startA + (CGFloat)(M_PI * 2.0 * frac);
+        [ringCol setStroke];
+        CGContextAddArc(ctx, center.x, center.y, radius, startA, endA, 0);
+        CGContextStrokePath(ctx);
 
-    // Center iPhone / charging bolt glyph
-    if (charging) {
-        [ringCol setFill];
-        CGFloat cx = center.x, cy = center.y;
-        CGFloat s = side * 0.22f;
-        CGContextMoveToPoint(ctx, cx + s * 0.15f, cy - s);
-        CGContextAddLineToPoint(ctx, cx - s * 0.55f, cy + s * 0.1f);
-        CGContextAddLineToPoint(ctx, cx - s * 0.05f, cy + s * 0.1f);
-        CGContextAddLineToPoint(ctx, cx - s * 0.20f, cy + s);
-        CGContextAddLineToPoint(ctx, cx + s * 0.55f, cy - s * 0.1f);
-        CGContextAddLineToPoint(ctx, cx + s * 0.05f, cy - s * 0.1f);
-        CGContextClosePath(ctx);
-        CGContextFillPath(ctx);
-    } else {
-        [glyphCol setStroke];
-        [glyphCol setFill];
-        CGFloat pw = side * 0.24f;
-        CGFloat ph = side * 0.36f;
-        CGRect pr = CGRectMake(center.x - pw * 0.5f, center.y - ph * 0.5f, pw, ph);
-        UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:pr cornerRadius:2.6f];
-        body.lineWidth = 1.6f;
-        [body stroke];
-        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(center.x - 1.3f, CGRectGetMaxY(pr) - 4.2f, 2.6f, 2.6f)] fill];
+        if (kind == 0) {
+            // Crisp iOS 18 iPhone glyph centered inside ring
+            [glyphCol setStroke];
+            [glyphCol setFill];
+            CGFloat pw = side * 0.25f;
+            CGFloat ph = side * 0.40f;
+            CGRect pr = CGRectMake(center.x - pw * 0.5f, center.y - ph * 0.5f, pw, ph);
+            UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:pr cornerRadius:2.4f];
+            body.lineWidth = 1.65f;
+            [body stroke];
+            // Subtle top notch/speaker + bottom home indicator
+            CGFloat spW = pw * 0.36f;
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(center.x - spW * 0.5f, pr.origin.y + 2.3f, spW, 1.3f) cornerRadius:0.65f] fill];
+            CGFloat hbW = pw * 0.44f;
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(center.x - hbW * 0.5f, CGRectGetMaxY(pr) - 3.3f, hbW, 1.2f) cornerRadius:0.6f] fill];
+        } else {
+            // Crisp iOS 18 AirPods pair glyph centered inside ring
+            [glyphCol setFill];
+            CGFloat cx = center.x;
+            CGFloat cy = center.y;
+            CGFloat headR = side * 0.088f;
+            CGFloat stemW = MAX(2.2f, side * 0.055f);
+            CGFloat stemH = side * 0.19f;
+            // Left earbud head + stem
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - headR * 2.25f, cy - headR * 1.45f, headR * 2.0f, headR * 1.85f)] fill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(cx - headR * 1.15f, cy - headR * 0.45f, stemW, stemH) cornerRadius:stemW * 0.45f] fill];
+            // Right earbud head + stem
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx + headR * 0.25f, cy - headR * 1.45f, headR * 2.0f, headR * 1.85f)] fill];
+            [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(cx + headR * 1.15f - stemW, cy - headR * 0.45f, stemW, stemH) cornerRadius:stemW * 0.45f] fill];
+        }
+
+        // Subtle charging lightning badge tucked cleanly at top of ring when charging
+        if (charging) {
+            CGFloat bx = center.x;
+            CGFloat by = center.y - radius;
+            CGFloat s = MAX(4.2f, side * 0.115f);
+            if (cutoutCol) {
+                [cutoutCol setFill];
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(bx - s * 1.05f, by - s * 1.05f, s * 2.1f, s * 2.1f)] fill];
+            }
+            [ringCol setFill];
+            CGContextMoveToPoint(ctx, bx + s * 0.12f, by - s * 0.95f);
+            CGContextAddLineToPoint(ctx, bx - s * 0.58f, by + s * 0.08f);
+            CGContextAddLineToPoint(ctx, bx - s * 0.04f, by + s * 0.08f);
+            CGContextAddLineToPoint(ctx, bx - s * 0.18f, by + s * 0.95f);
+            CGContextAddLineToPoint(ctx, bx + s * 0.58f, by - s * 0.08f);
+            CGContextAddLineToPoint(ctx, bx + s * 0.04f, by - s * 0.08f);
+            CGContextClosePath(ctx);
+            CGContextFillPath(ctx);
+        }
     }
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return img;
+}
+
+static NSArray *HW18CollectBatteryDevices(void) {
+    // Returns array of NSDictionary: { "pct": NSNumber, "charging": NSNumber, "kind": NSNumber (0=iPhone, 1=BT) }
+    NSMutableArray *list = [NSMutableArray array];
+
+    int pct = -1;
+    BOOL charging = NO;
+    Class uiCls = NSClassFromString(@"SBUIController");
+    if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
+        SBUIController *uic = [uiCls sharedInstance];
+        if ([uic respondsToSelector:@selector(batteryCapacityAsPercentage)]) {
+            int p = [uic batteryCapacityAsPercentage];
+            if (p >= 0 && p <= 100) pct = p;
+        }
+        if (pct < 0 && [uic respondsToSelector:@selector(curvedBatteryCapacityAsPercentage)]) {
+            int p = [uic curvedBatteryCapacityAsPercentage];
+            if (p >= 0 && p <= 100) pct = p;
+        }
+        if ([uic respondsToSelector:@selector(isBatteryCharging)]) charging = [uic isBatteryCharging];
+        else if ([uic respondsToSelector:@selector(isOnAC)]) charging = [uic isOnAC];
+    }
+    UIDevice *dev = [UIDevice currentDevice];
+    dev.batteryMonitoringEnabled = YES;
+    if (pct < 0) pct = (dev.batteryLevel >= 0.0f) ? (int)lroundf(dev.batteryLevel * 100.0f) : 100;
+    if (!charging) charging = (dev.batteryState == UIDeviceBatteryStateCharging || dev.batteryState == UIDeviceBatteryStateFull);
+    pct = MAX(0, MIN(100, pct));
+
+    NSDictionary *phoneEntry = [NSDictionary dictionaryWithObjectsAndKeys:
+        [NSNumber numberWithInt:pct], @"pct",
+        [NSNumber numberWithBool:charging], @"charging",
+        [NSNumber numberWithInt:0], @"kind",
+        nil];
+    [list addObject:phoneEntry];
+
+    // Also inspect connected Bluetooth audio devices reporting battery level (AirPods / headsets)
+    static BOOL triedBTDlopen = NO;
+    if (!triedBTDlopen) {
+        triedBTDlopen = YES;
+        dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager", RTLD_LAZY);
+    }
+    Class btCls = NSClassFromString(@"BluetoothManager");
+    if (btCls && [btCls respondsToSelector:@selector(sharedInstance)]) {
+        @try {
+            id btMgr = ((id (*)(id, SEL))objc_msgSend)(btCls, @selector(sharedInstance));
+            SEL connSel = NSSelectorFromString(@"connectedDevices");
+            if (btMgr && [btMgr respondsToSelector:connSel]) {
+                NSArray *devs = ((id (*)(id, SEL))objc_msgSend)(btMgr, connSel);
+                SEL supSel = NSSelectorFromString(@"supportsBatteryLevel");
+                SEL lvlSel = NSSelectorFromString(@"batteryLevel");
+                for (id btDev in devs) {
+                    if (list.count >= 4) break;
+                    if (![btDev respondsToSelector:supSel] || ![btDev respondsToSelector:lvlSel]) continue;
+                    BOOL supports = ((BOOL (*)(id, SEL))objc_msgSend)(btDev, supSel);
+                    if (!supports) continue;
+                    int btPct = ((int (*)(id, SEL))objc_msgSend)(btDev, lvlSel);
+                    if (btPct >= 0 && btPct <= 100) {
+                        NSDictionary *btEntry = [NSDictionary dictionaryWithObjectsAndKeys:
+                            [NSNumber numberWithInt:btPct], @"pct",
+                            [NSNumber numberWithBool:NO], @"charging",
+                            [NSNumber numberWithInt:1], @"kind",
+                            nil];
+                        [list addObject:btEntry];
+                    }
+                }
+            }
+        } @catch (NSException *e) {
+        }
+    }
+    return list;
 }
 
 static UIImage *HW18CalendarGridImage(CGSize sz, UIColor *textCol, UIColor *mutedCol) {
@@ -969,12 +1068,11 @@ static HW18Manager *HW18SharedManager(void);
 @property (nonatomic, strong) UILabel *calMonthLabel;
 @property (nonatomic, strong) UIImageView *calGridImage;
 
-// Battery subviews
-@property (nonatomic, strong) UIImageView *batRingImage;
-@property (nonatomic, strong) UILabel *batPctLabel;
-@property (nonatomic, strong) UILabel *batSubLabel;
-@property (nonatomic, strong) UIView *batTrack;
-@property (nonatomic, strong) UIView *batFill;
+// Battery subviews (Authentic iOS 18 Small 1-dev / 4-ring & Medium 4-ring)
+@property (nonatomic, strong) NSMutableArray *batSlotRings;
+@property (nonatomic, strong) NSMutableArray *batSlotLabels;
+@property (nonatomic, strong) UILabel *batBigPctLabel;
+@property (nonatomic, assign) NSInteger batDeviceCount;
 
 // Music subviews
 @property (nonatomic, strong) UIImageView *musArtView;
@@ -1110,7 +1208,7 @@ static HW18Manager *HW18SharedManager(void);
     self.wHourTimeLabels = nil; self.wHourIcons = nil; self.wHourTempLabels = nil;
     self.photoView = nil; self.photoPlaceholder = nil;
     self.calWeekdayLabel = nil; self.calDayLabel = nil; self.calMonthLabel = nil; self.calGridImage = nil;
-    self.batRingImage = nil; self.batPctLabel = nil; self.batSubLabel = nil; self.batTrack = nil; self.batFill = nil;
+    self.batSlotRings = nil; self.batSlotLabels = nil; self.batBigPctLabel = nil; self.batDeviceCount = 0;
     self.musArtView = nil; self.musNoteIcon = nil; self.musTitleLabel = nil; self.musArtistLabel = nil;
     self.musPrevBtn = nil; self.musPlayBtn = nil; self.musNextBtn = nil;
 }
@@ -1239,29 +1337,31 @@ static HW18Manager *HW18SharedManager(void);
 }
 
 - (void)buildBatterySubviews {
-    self.batRingImage = [[UIImageView alloc] initWithFrame:CGRectZero];
-    self.batRingImage.contentMode = UIViewContentModeScaleAspectFit;
-    [self.cardBody addSubview:self.batRingImage];
+    self.batSlotRings = [NSMutableArray array];
+    self.batSlotLabels = [NSMutableArray array];
+    for (int i = 0; i < 4; i++) {
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectZero];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        [self.cardBody addSubview:iv];
+        [self.batSlotRings addObject:iv];
 
-    self.batPctLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.batPctLabel.backgroundColor = [UIColor clearColor];
-    self.batPctLabel.font = [UIFont fontWithName:@"HelveticaNeue-Bold" size:24.0f];
-    if (!self.batPctLabel.font) self.batPctLabel.font = [UIFont boldSystemFontOfSize:24.0f];
-    [self.cardBody addSubview:self.batPctLabel];
+        UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectZero];
+        lbl.backgroundColor = [UIColor clearColor];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        lbl.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:14.5f];
+        if (!lbl.font) lbl.font = [UIFont systemFontOfSize:14.5f];
+        [self.cardBody addSubview:lbl];
+        [self.batSlotLabels addObject:lbl];
+    }
 
-    self.batSubLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.batSubLabel.backgroundColor = [UIColor clearColor];
-    self.batSubLabel.font = [UIFont fontWithName:@"HelveticaNeue-Medium" size:12.0f];
-    if (!self.batSubLabel.font) self.batSubLabel.font = [UIFont systemFontOfSize:12.0f];
-    [self.cardBody addSubview:self.batSubLabel];
-
-    self.batTrack = [[UIView alloc] initWithFrame:CGRectZero];
-    self.batTrack.layer.cornerRadius = 3.0f;
-    self.batTrack.clipsToBounds = YES;
-    [self.cardBody addSubview:self.batTrack];
-
-    self.batFill = [[UIView alloc] initWithFrame:CGRectZero];
-    [self.batTrack addSubview:self.batFill];
+    self.batBigPctLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.batBigPctLabel.backgroundColor = [UIColor clearColor];
+    self.batBigPctLabel.textAlignment = NSTextAlignmentLeft;
+    self.batBigPctLabel.font = [UIFont fontWithName:@"HelveticaNeue" size:34.0f];
+    if (!self.batBigPctLabel.font) self.batBigPctLabel.font = [UIFont systemFontOfSize:34.0f];
+    self.batBigPctLabel.adjustsFontSizeToFitWidth = YES;
+    self.batBigPctLabel.minimumScaleFactor = 0.75f;
+    [self.cardBody addSubview:self.batBigPctLabel];
 }
 
 - (void)buildMusicSubviews {
@@ -1372,8 +1472,9 @@ static HW18Manager *HW18SharedManager(void);
             top = [UIColor colorWithRed:0.13f green:0.13f blue:0.15f alpha:0.96f];
             bot = [UIColor colorWithRed:0.09f green:0.09f blue:0.11f alpha:0.96f];
         } else if ([self.config.type isEqualToString:@"battery"]) {
-            top = [UIColor colorWithRed:0.14f green:0.14f blue:0.16f alpha:0.94f];
-            bot = [UIColor colorWithRed:0.09f green:0.09f blue:0.11f alpha:0.94f];
+            // Deep iOS 18 Batteries charcoal navy matching reference screenshot
+            top = [UIColor colorWithRed:0.09f green:0.10f blue:0.13f alpha:0.96f];
+            bot = [UIColor colorWithRed:0.07f green:0.08f blue:0.11f alpha:0.96f];
         } else {
             top = [UIColor colorWithRed:0.18f green:0.20f blue:0.26f alpha:0.94f];
             bot = [UIColor colorWithRed:0.11f green:0.13f blue:0.18f alpha:0.94f];
@@ -1483,24 +1584,56 @@ static HW18Manager *HW18SharedManager(void);
         }
     } else if ([self.config.type isEqualToString:@"battery"]) {
         if (isWide) {
-            CGFloat ringS = MIN(80.0f, ch - 30.0f);
-            self.batRingImage.frame = CGRectMake(18.0f, (ch - ringS) * 0.5f, ringS, ringS);
-            CGFloat rx = 18.0f + ringS + 16.0f;
-            CGFloat rw = cw - rx - 18.0f;
-            self.batPctLabel.textAlignment = NSTextAlignmentLeft;
-            self.batPctLabel.frame = CGRectMake(rx, 24.0f, rw, 30.0f);
-            self.batSubLabel.textAlignment = NSTextAlignmentLeft;
-            self.batSubLabel.frame = CGRectMake(rx, 56.0f, rw, 16.0f);
-            self.batTrack.hidden = NO;
-            self.batTrack.frame = CGRectMake(rx, 82.0f, rw, 7.0f);
+            // Medium (4x2): 4 horizontal rings side-by-side + centered % underneath active slots!
+            self.batBigPctLabel.hidden = YES;
+            CGFloat padX = 12.0f;
+            CGFloat colW = (cw - padX * 2.0f) / 4.0f;
+            CGFloat ringS = MIN(56.0f, colW - 6.0f);
+            CGFloat ringY = floorf((float)((ch - (ringS + 28.0f)) * 0.5f));
+            for (NSUInteger i = 0; i < 4 && i < self.batSlotRings.count; i++) {
+                UIImageView *iv = [self.batSlotRings objectAtIndex:i];
+                UILabel *lbl = [self.batSlotLabels objectAtIndex:i];
+                CGFloat cx = padX + colW * (CGFloat)i;
+                iv.hidden = NO;
+                iv.frame = CGRectMake(cx + (colW - ringS) * 0.5f, ringY, ringS, ringS);
+                lbl.hidden = (lbl.text.length == 0);
+                lbl.frame = CGRectMake(cx, ringY + ringS + 9.0f, colW, 19.0f);
+            }
+        } else if (self.batDeviceCount >= 2) {
+            // Small (2x2) with 2+ devices: crisp 2x2 grid of 4 circles!
+            self.batBigPctLabel.hidden = YES;
+            CGFloat padX = 12.0f;
+            CGFloat padY = 14.0f;
+            CGFloat ringS = MIN(52.0f, floorf((float)((MIN(cw - padX * 2.0f, ch - padY * 2.0f) - 10.0f) * 0.5f)));
+            CGFloat gapX = MAX(8.0f, cw - padX * 2.0f - ringS * 2.0f);
+            CGFloat gapY = MAX(8.0f, ch - padY * 2.0f - ringS * 2.0f);
+            for (NSUInteger i = 0; i < 4 && i < self.batSlotRings.count; i++) {
+                UIImageView *iv = [self.batSlotRings objectAtIndex:i];
+                UILabel *lbl = [self.batSlotLabels objectAtIndex:i];
+                NSUInteger c = i % 2;
+                NSUInteger r = i / 2;
+                iv.hidden = NO;
+                iv.frame = CGRectMake(padX + (CGFloat)c * (ringS + gapX),
+                                      padY + (CGFloat)r * (ringS + gapY),
+                                      ringS, ringS);
+                lbl.hidden = YES;
+            }
         } else {
-            CGFloat ringS = 64.0f;
-            self.batRingImage.frame = CGRectMake((cw - ringS) * 0.5f, 14.0f, ringS, ringS);
-            self.batPctLabel.textAlignment = NSTextAlignmentCenter;
-            self.batPctLabel.frame = CGRectMake(8.0f, 82.0f, cw - 16.0f, 28.0f);
-            self.batSubLabel.textAlignment = NSTextAlignmentCenter;
-            self.batSubLabel.frame = CGRectMake(8.0f, 111.0f, cw - 16.0f, 16.0f);
-            self.batTrack.hidden = YES;
+            // Small (2x2) with 1 device: top-left ring + large bottom-left "60%" (exact iOS 18 style!)
+            CGFloat ringS = 56.0f;
+            for (NSUInteger i = 0; i < 4 && i < self.batSlotRings.count; i++) {
+                UIImageView *iv = [self.batSlotRings objectAtIndex:i];
+                UILabel *lbl = [self.batSlotLabels objectAtIndex:i];
+                lbl.hidden = YES;
+                if (i == 0) {
+                    iv.hidden = NO;
+                    iv.frame = CGRectMake(14.0f, 14.0f, ringS, ringS);
+                } else {
+                    iv.hidden = YES;
+                }
+            }
+            self.batBigPctLabel.hidden = NO;
+            self.batBigPctLabel.frame = CGRectMake(14.0f, ch - 52.0f, cw - 24.0f, 40.0f);
         }
     } else if ([self.config.type isEqualToString:@"music"]) {
         if (isWide) {
@@ -1602,44 +1735,40 @@ static HW18Manager *HW18SharedManager(void);
             self.calGridImage.image = HW18CalendarGridImage(CGSizeMake(154.0f, 120.0f), primaryInk, mutedInk);
         }
     } else if ([self.config.type isEqualToString:@"battery"]) {
-        int pct = -1;
-        BOOL charging = NO;
-        Class uiCls = NSClassFromString(@"SBUIController");
-        if (uiCls && [uiCls respondsToSelector:@selector(sharedInstance)]) {
-            SBUIController *uic = [uiCls sharedInstance];
-            if ([uic respondsToSelector:@selector(batteryCapacityAsPercentage)]) {
-                int p = [uic batteryCapacityAsPercentage];
-                if (p >= 0 && p <= 100) pct = p;
+        NSArray *devices = HW18CollectBatteryDevices();
+        self.batDeviceCount = (NSInteger)devices.count;
+
+        UIColor *trackCol  = isLight ? [UIColor colorWithWhite:0.0f alpha:0.10f] : [UIColor colorWithWhite:1.0f alpha:0.15f];
+        UIColor *cutoutCol = isLight ? [UIColor colorWithRed:0.95f green:0.95f blue:0.96f alpha:1.0f]
+                                     : [UIColor colorWithRed:0.09f green:0.10f blue:0.13f alpha:1.0f];
+        CGFloat ringS = ([self.config spanCols] >= 4) ? 56.0f : ((self.batDeviceCount >= 2) ? 52.0f : 56.0f);
+
+        for (NSUInteger i = 0; i < 4 && i < self.batSlotRings.count; i++) {
+            UIImageView *iv = [self.batSlotRings objectAtIndex:i];
+            UILabel *lbl = [self.batSlotLabels objectAtIndex:i];
+            lbl.textColor = primaryInk;
+            if (i < devices.count) {
+                NSDictionary *d = [devices objectAtIndex:i];
+                int pct = [(NSNumber *)[d objectForKey:@"pct"] intValue];
+                BOOL charging = [(NSNumber *)[d objectForKey:@"charging"] boolValue];
+                int kind = [(NSNumber *)[d objectForKey:@"kind"] intValue];
+
+                UIColor *ringCol = [UIColor colorWithRed:0.19f green:0.82f blue:0.35f alpha:1.0f];
+                if (!charging && pct <= 10) ringCol = [UIColor colorWithRed:1.0f green:0.27f blue:0.23f alpha:1.0f];
+                else if (!charging && pct <= 20) ringCol = [UIColor colorWithRed:1.0f green:0.62f blue:0.04f alpha:1.0f];
+
+                iv.image = HW18BatteryRingImage(pct, charging, kind, ringS, ringCol, trackCol, primaryInk, cutoutCol);
+                lbl.text = [NSString stringWithFormat:@"%d%%", pct];
+                if (i == 0) {
+                    self.batBigPctLabel.text = [NSString stringWithFormat:@"%d%%", pct];
+                    self.batBigPctLabel.textColor = primaryInk;
+                }
+            } else {
+                iv.image = HW18BatteryRingImage(0, NO, -1, ringS, trackCol, trackCol, primaryInk, nil);
+                lbl.text = @"";
             }
-            if (pct < 0 && [uic respondsToSelector:@selector(curvedBatteryCapacityAsPercentage)]) {
-                int p = [uic curvedBatteryCapacityAsPercentage];
-                if (p >= 0 && p <= 100) pct = p;
-            }
-            if ([uic respondsToSelector:@selector(isBatteryCharging)]) charging = [uic isBatteryCharging];
-            else if ([uic respondsToSelector:@selector(isOnAC)]) charging = [uic isOnAC];
         }
-        UIDevice *dev = [UIDevice currentDevice];
-        dev.batteryMonitoringEnabled = YES;
-        if (pct < 0) pct = (dev.batteryLevel >= 0.0f) ? (int)lroundf(dev.batteryLevel * 100.0f) : 100;
-        if (!charging) charging = (dev.batteryState == UIDeviceBatteryStateCharging || dev.batteryState == UIDeviceBatteryStateFull);
-        pct = MAX(0, MIN(100, pct));
-
-        UIColor *ringCol = [UIColor colorWithRed:0.20f green:0.84f blue:0.42f alpha:1.0f];
-        if (!charging && pct <= 10) ringCol = [UIColor colorWithRed:1.0f green:0.27f blue:0.23f alpha:1.0f];
-        else if (!charging && pct <= 20) ringCol = [UIColor colorWithRed:1.0f green:0.62f blue:0.04f alpha:1.0f];
-        UIColor *trackCol = isLight ? [UIColor colorWithWhite:0.0f alpha:0.10f] : [UIColor colorWithWhite:1.0f alpha:0.16f];
-
-        CGFloat ringS = ([self.config spanCols] >= 4) ? 78.0f : 64.0f;
-        self.batRingImage.image = HW18BatteryRingImage(pct, charging, ringS, ringCol, trackCol, primaryInk);
-        self.batPctLabel.text = [NSString stringWithFormat:@"%d%%", pct];
-        self.batPctLabel.textColor = primaryInk;
-        NSString *devName = (dev.name.length > 0) ? dev.name : @"iPhone";
-        self.batSubLabel.text = charging ? (HW18IsVietnamese() ? @"\u0110ang s\u1ea1c" : @"Charging") : devName;
-        self.batSubLabel.textColor = mutedInk;
-        self.batTrack.backgroundColor = trackCol;
-        self.batFill.backgroundColor = ringCol;
-        float frac = MAX(0.05f, MIN(1.0f, (float)pct / 100.0f));
-        self.batFill.frame = CGRectMake(0.0f, 0.0f, self.batTrack.bounds.size.width * frac, self.batTrack.bounds.size.height);
+        [self setNeedsLayout];
     } else if ([self.config.type isEqualToString:@"music"]) {
         NSString *title = nil;
         NSString *artist = nil;
@@ -3096,6 +3225,9 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
         UIApplicationSignificantTimeChangeNotification,
         @"SBMediaNowPlayingChangedNotification",
         @"SBMediaNowPlayingPlaybackStateChangedNotification",
+        @"BluetoothDeviceConnectSuccessNotification",
+        @"BluetoothDeviceDisconnectSuccessNotification",
+        @"BluetoothDeviceBatteryChangedNotification",
         nil];
     for (NSString *nName in refreshNotes) {
         [nc addObserverForName:nName
