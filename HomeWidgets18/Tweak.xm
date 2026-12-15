@@ -1040,6 +1040,7 @@ static HW18Manager *HW18SharedManager(void);
 - (NSInteger)minimumPageCountForPageControl:(UIPageControl *)pc;
 - (void)setWidgetsScattered:(BOOL)scattered animated:(BOOL)animated delay:(NSTimeInterval)delay;
 - (void)playUnlockFlyInAnimation;
+- (void)restoreWidgetsIfOnHomeScreenAnimated:(BOOL)animated;
 - (void)launchBundleIdentifier:(NSString *)bundleID;
 @end
 
@@ -2711,6 +2712,32 @@ static void HW18CollectHomeListViewsInTree(UIView *root, NSMutableArray *outArr,
     }];
 }
 
+static BOOL HW18IsUnlockedOnHomeScreen(void) {
+    Class awayCls = NSClassFromString(@"SBAwayController");
+    if (awayCls && [awayCls respondsToSelector:@selector(sharedAwayControllerIfExists)]) {
+        id away = ((id (*)(id, SEL))objc_msgSend)(awayCls, @selector(sharedAwayControllerIfExists));
+        if (away && [away respondsToSelector:@selector(isLocked)]) {
+            BOOL locked = ((BOOL (*)(id, SEL))objc_msgSend)(away, @selector(isLocked));
+            if (locked) return NO;
+        }
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    SEL frontSel = NSSelectorFromString(@"_accessibilityFrontMostApplication");
+    if (app && [app respondsToSelector:frontSel]) {
+        id front = ((id (*)(id, SEL))objc_msgSend)(app, frontSel);
+        if (front != nil) return NO;
+    }
+    return YES;
+}
+
+- (void)restoreWidgetsIfOnHomeScreenAnimated:(BOOL)animated {
+    if (!self.widgetsScattered) return;
+    if (CFAbsoluteTimeGetCurrent() < self.unlockAnimatingUntil) return;
+    if (HW18IsUnlockedOnHomeScreen()) {
+        [self setWidgetsScattered:NO animated:animated delay:0.0];
+    }
+}
+
 - (void)launchBundleIdentifier:(NSString *)bundleID {
     if (bundleID.length == 0) return;
     Class acCls = NSClassFromString(@"SBApplicationController");
@@ -2822,6 +2849,14 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
         size.width = minW;
     }
     %orig(size);
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    HW18Manager *mgr = HW18SharedManager();
+    if (mgr.widgetsScattered) {
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    }
+    return %orig;
 }
 
 %end
@@ -2984,6 +3019,47 @@ static void HW18DarwinPrefsChanged(CFNotificationCenterRef center, void *observe
         [HW18SharedManager() playUnlockFlyInAnimation];
     }
     %orig;
+}
+
+%end
+
+// Catch app termination / quick kill from Switcher6 or crashes returning directly to Home Screen!
+%hook SpringBoard
+
+- (void)frontDisplayDidChange {
+    %orig;
+    HW18Manager *mgr = HW18SharedManager();
+    [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    });
+}
+
+- (void)frontDisplayDidChange:(id)display {
+    %orig;
+    HW18Manager *mgr = HW18SharedManager();
+    [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [mgr restoreWidgetsIfOnHomeScreenAnimated:YES];
+    });
+}
+
+%end
+
+%hook SBApplication
+
+- (void)exitedCommon {
+    %orig;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:YES];
+    });
+}
+
+- (void)exitedAbnormally {
+    %orig;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [HW18SharedManager() restoreWidgetsIfOnHomeScreenAnimated:YES];
+    });
 }
 
 %end
